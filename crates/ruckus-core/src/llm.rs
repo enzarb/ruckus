@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
@@ -26,6 +26,13 @@ pub struct LlmConfig {
     /// the model before the first token, but not the length of an answer that keeps streaming.
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
+    /// Keep retrying for this long while the endpoint is unavailable: it can't be reached, or
+    /// answers 429, 502, 503 or 504. 0 fails at once.
+    #[serde(default = "default_retry_for_secs")]
+    pub retry_for_secs: u64,
+    /// Also retry a 404, for a gateway that answers it while a model restarts.
+    #[serde(default)]
+    pub retry_not_found: bool,
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
@@ -44,6 +51,10 @@ pub const fn default_idle_timeout_secs() -> u64 {
     300
 }
 
+pub const fn default_retry_for_secs() -> u64 {
+    30
+}
+
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
@@ -51,6 +62,8 @@ impl Default for LlmConfig {
             api_key: None,
             model: "gpt-4o".to_string(),
             idle_timeout_secs: default_idle_timeout_secs(),
+            retry_for_secs: default_retry_for_secs(),
+            retry_not_found: false,
             temperature: None,
             max_tokens: None,
             extra_headers: HashMap::new(),
@@ -126,6 +139,50 @@ impl OpenAiCompatProvider {
             trimmed.to_string()
         } else {
             format!("{trimmed}/chat/completions")
+        }
+    }
+
+    /// Send the request, waiting out an endpoint that is unavailable for a moment. Nothing has been
+    /// streamed yet at this point, so a retry can't repeat output.
+    async fn send(&self, payload: &Value) -> Result<reqwest::Response> {
+        let started = Instant::now();
+        let limit = Duration::from_secs(self.config.retry_for_secs);
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let sent = self.client.post(self.endpoint()).json(payload).send().await;
+            let (error, transient) = match sent {
+                Ok(resp) if resp.status().is_success() => return Ok(resp),
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    let transient = matches!(status.as_u16(), 429 | 502 | 503 | 504)
+                        || (self.config.retry_not_found && status.as_u16() == 404);
+                    let error = RuckusError::Llm(format!(
+                        "HTTP {status} from OpenAI-compatible endpoint: {body}"
+                    ));
+                    (error, transient)
+                }
+                Err(e) => {
+                    let transient = e.is_connect();
+                    (request_error(e, self.config.idle_timeout_secs), transient)
+                }
+            };
+            if !transient || self.config.retry_for_secs == 0 {
+                return Err(error);
+            }
+            if started.elapsed() + delay > limit {
+                return Err(RuckusError::Llm(format!(
+                    "The model '{}' is not available, gave up after {} seconds: {error}",
+                    self.config.model,
+                    started.elapsed().as_secs()
+                )));
+            }
+            tracing::warn!(
+                "The model is not available, retrying for up to {} seconds: {error}",
+                self.config.retry_for_secs
+            );
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(15));
         }
     }
 
@@ -301,21 +358,7 @@ impl LlmProvider for OpenAiCompatProvider {
 
     async fn complete_stream(&self, request: CompletionRequest) -> Result<LlmEventStream> {
         let payload = self.build_payload(&request);
-        let resp = self
-            .client
-            .post(self.endpoint())
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| request_error(e, self.config.idle_timeout_secs))?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(RuckusError::Llm(format!(
-                "HTTP {status} from OpenAI-compatible endpoint: {body}"
-            )));
-        }
+        let resp = self.send(&payload).await?;
 
         let parse_think = self.config.thinking.parse_inline_tags;
         let parse_inline_tools = self.config.tool_call_format.parse_inline_tool_calls();
@@ -804,11 +847,16 @@ mod tests {
     }
 
     async fn collect(base_url: String, idle_timeout_secs: u64) -> Result<String> {
-        let provider = OpenAiCompatProvider::new(LlmConfig {
+        collect_with(LlmConfig {
             base_url,
             idle_timeout_secs,
             ..Default::default()
-        })?;
+        })
+        .await
+    }
+
+    async fn collect_with(config: LlmConfig) -> Result<String> {
+        let provider = OpenAiCompatProvider::new(config)?;
         let mut stream = provider
             .complete_stream(CompletionRequest {
                 messages: vec![Message::user("hi")],
@@ -828,6 +876,65 @@ mod tests {
 
     const HEAD: &[u8] =
         b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+
+    /// Answer each connection with the next status line, then with one that streams "ok".
+    async fn serve_after(failures: Vec<&'static str>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut failures = failures.into_iter();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 16384];
+                let _ = socket.read(&mut request).await;
+                let reply = match failures.next() {
+                    Some(status) => format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: 4\r\nconnection: close\r\n\r\nnope"
+                    )
+                    .into_bytes(),
+                    None => {
+                        let ok = b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n";
+                        [HEAD, ok].concat()
+                    }
+                };
+                let _ = socket.write_all(&reply).await;
+            }
+        });
+        url
+    }
+
+    async fn ask(base_url: String, retry_for_secs: u64, retry_not_found: bool) -> Result<String> {
+        collect_with(LlmConfig {
+            base_url,
+            retry_for_secs,
+            retry_not_found,
+            ..Default::default()
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn waits_out_a_restarting_model() {
+        let url = serve_after(vec!["503 Service Unavailable"]).await;
+        assert_eq!(ask(url, 10, false).await.unwrap(), "ok");
+        let url = serve_after(vec!["404 Not Found"]).await;
+        assert_eq!(ask(url, 10, true).await.unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn gives_up_when_retrying_cannot_help() {
+        // A wrong model name or key fails at once.
+        for status in ["404 Not Found", "401 Unauthorized"] {
+            let url = serve_after(vec![status]).await;
+            let error = ask(url, 10, false).await.unwrap_err().to_string();
+            assert!(error.contains(status), "{error}");
+        }
+        // An endpoint that stays away fails when the time is up.
+        let url = serve_after(vec!["503 Service Unavailable"; 9]).await;
+        let error = ask(url, 2, false).await.unwrap_err().to_string();
+        assert!(error.contains("not available, gave up after 1 seconds"), "{error}");
+    }
 
     #[tokio::test]
     async fn a_silent_model_times_out() {

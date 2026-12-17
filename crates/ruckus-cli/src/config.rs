@@ -15,12 +15,17 @@ const SYSTEM_CONFIG_PATH: &str = "/etc/ruckus/config.toml";
 
 /// Built-in profile for the myllm gateway, present when `EZ_MYLLM_BASE_URL` is set (enzarb
 /// sandboxes set it). It is the default model there until the user configures another.
+///
+/// `chat` is the gateway's alias for whichever chat model it currently runs. While that model is
+/// restarted or swapped, the gateway answers 404 or 503, often for minutes.
 pub const MYLLM_PROFILE: &str = "myllm";
 const MYLLM_PROFILE_TOML: &str = r#"
 [llms.myllm]
 base_url = "${EZ_MYLLM_BASE_URL}"
 api_key = "${MYLLM_API_KEY?}"
-model = "${RUCKUS_MODEL:-inkling2:mini}"
+model = "${RUCKUS_MODEL:-chat}"
+retry_for_secs = 300
+retry_not_found = true
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -74,6 +79,10 @@ pub struct LlmProfileConfig {
     pub model: String,
     /// Give up when the endpoint sends nothing for this many seconds (0 = wait forever).
     pub idle_timeout_secs: u64,
+    /// Keep retrying this long while the endpoint is unavailable (0 = fail at once).
+    pub retry_for_secs: u64,
+    /// Treat a 404 as unavailable too, rather than as a wrong model name.
+    pub retry_not_found: bool,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     #[serde(default)]
@@ -97,6 +106,8 @@ impl Default for LlmProfileConfig {
             no_auth: false,
             model: "gpt-4o".to_string(),
             idle_timeout_secs: ruckus_core::llm::default_idle_timeout_secs(),
+            retry_for_secs: ruckus_core::llm::default_retry_for_secs(),
+            retry_not_found: false,
             temperature: None,
             max_tokens: None,
             extra_headers: BTreeMap::new(),
@@ -126,6 +137,8 @@ impl LlmProfileConfig {
             api_key: non_empty(self.api_key),
             model: self.model,
             idle_timeout_secs: self.idle_timeout_secs,
+            retry_for_secs: self.retry_for_secs,
+            retry_not_found: self.retry_not_found,
             temperature: self.temperature,
             max_tokens: self.max_tokens,
             extra_headers: self.extra_headers.into_iter().collect(),
@@ -946,6 +959,8 @@ api_key = "${OPENAI_API_KEY?}"
 model = "${RUCKUS_MODEL:-gpt-4o}"
 # Give up when the model sends nothing for this long, including while it loads (0 = never)
 # idle_timeout_secs = 300
+# Keep retrying this long while the endpoint is unavailable (0 = fail at once)
+# retry_for_secs = 30
 # temperature = 0.2
 # max_tokens = 8192
 
@@ -1284,6 +1299,8 @@ tavily_api_key = "${TAVILY_KEY?}"
         let llm = cfg.resolve_llm_profile(None).unwrap();
         assert_eq!(cfg.agent.default_llm, MYLLM_PROFILE);
         assert_eq!(llm.base_url, "http://gateway.test/v1");
+        assert_eq!(llm.model, "chat");
+        assert!(llm.retry_not_found);
         assert!(llm.has_credentials());
 
         store_llm_profile(&path, "default", "https://api.test/v1", "m", Some("a$b${X}")).unwrap();

@@ -119,8 +119,11 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum AuthAction {
-    /// Show whether the selected model is usable (exit 0) or not (exit 1), without calling it
+    /// Show whether the selected model is usable (exit 0) or not (exit 1)
     Status {
+        /// Also send the model a short request; without this, nothing goes over the network
+        #[arg(long, default_value_t = false)]
+        check: bool,
         /// Print one line of JSON
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -337,7 +340,7 @@ async fn main() -> anyhow::Result<()> {
         return handle_config_cmd(&cli, action);
     }
     if let Commands::Auth { action } = &cli.command {
-        return handle_auth_cmd(&cli, action);
+        return handle_auth_cmd(&cli, action).await;
     }
 
     let (cfg, _locs) = load_config(
@@ -573,15 +576,25 @@ fn spawn_subagent_watcher(
     });
 }
 
-fn handle_auth_cmd(cli: &Cli, action: &AuthAction) -> anyhow::Result<()> {
+async fn handle_auth_cmd(cli: &Cli, action: &AuthAction) -> anyhow::Result<()> {
     match action {
-        AuthAction::Status { json } => {
-            let status = model_auth::status(
+        AuthAction::Status { check, json } => {
+            let mut status = model_auth::status(
                 &cli.workspace,
                 cli.config.as_deref(),
                 cli.profile.as_deref(),
                 cli.trust_project,
             );
+            if *check {
+                model_auth::check(
+                    &mut status,
+                    &cli.workspace,
+                    cli.config.as_deref(),
+                    cli.profile.as_deref(),
+                    cli.trust_project,
+                )
+                .await;
+            }
             model_auth::print_status(&status, *json)?;
             if !status.usable {
                 std::process::exit(1);

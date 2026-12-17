@@ -80,13 +80,14 @@ echo "$PROMPT" | ruckus run --headless --auto-approve -
 
 ruckus auth login            # save an endpoint, model and API key (asked without echo)
 ruckus auth status --json    # exit 0 if the model is usable, 1 if not; makes no network call
+ruckus auth status --check   # also asks the model for a short answer
 ```
 
 `ruckus auth` is about the model. `ruckus login` signs in to a `ruckus-server` for remote control.
 
 - `RUCKUS_CONFIG_DIR` — directory for `config.toml` and `credentials.json` (default `~/.config/ruckus`). `/etc/ruckus/config.toml` holds machine-wide defaults below it.
 - `RUCKUS_OSC7501=on` — report activity to the terminal (`ESC ] 7501 ; working|waiting|done|failed BEL`) from `chat` and `run`.
-- `EZ_MYLLM_BASE_URL`, `MYLLM_API_KEY` — when the first is set, as in enzarb sandboxes, a built-in `myllm` profile is the default until another model is configured.
+- `EZ_MYLLM_BASE_URL`, `MYLLM_API_KEY` — when the first is set, as in enzarb sandboxes, a built-in `myllm` profile is the default until another model is configured. It uses `chat`, the gateway's name for its current chat model, and waits up to 5 minutes when that model is being restarted.
 
 Ruckus doesn't update itself and sends no telemetry.
 

@@ -6,6 +6,9 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 
 use anyhow::{Context, bail};
+use futures_util::StreamExt;
+use ruckus_core::llm::{CompletionRequest, LlmEvent, LlmProvider};
+use ruckus_core::{Message, OpenAiCompatProvider};
 use serde::Serialize;
 
 use crate::auth;
@@ -20,6 +23,9 @@ pub struct AuthStatus {
     pub endpoint_host: Option<String>,
     /// Why it isn't usable. Never contains a key.
     pub reason: Option<String>,
+    /// With `--check`: whether the model answered a request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answers: Option<bool>,
     /// Signed in to a ruckus-server. Says nothing about the model.
     pub remote: bool,
 }
@@ -37,6 +43,7 @@ pub fn status(
         model: None,
         endpoint_host: None,
         reason: None,
+        answers: None,
         remote: false,
     };
     // Only the outermost message is shown: a TOML error's source can quote the line with a key.
@@ -56,6 +63,57 @@ pub fn status(
         || (cfg.server.url.is_none() && auth::has_any_token());
     describe(&cfg, profile, &mut out);
     out
+}
+
+/// Ask the model for one word. A failure makes the status not usable.
+pub async fn check(
+    out: &mut AuthStatus,
+    workspace: &Path,
+    explicit: Option<&Path>,
+    profile: Option<&str>,
+    trust_project: bool,
+) {
+    if !out.usable {
+        return;
+    }
+    let llm = load_config(workspace, explicit, profile, trust_project)
+        .and_then(|(cfg, _)| cfg.resolve_llm_profile(profile));
+    let result = match llm {
+        Ok(llm) => {
+            let key = llm.api_key.clone().unwrap_or_default();
+            ask_once(llm).await.map_err(|e| {
+                let text = e.to_string();
+                if key.is_empty() { text } else { text.replace(&key, "***") }
+            })
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    out.answers = Some(result.is_ok());
+    if let Err(reason) = result {
+        out.usable = false;
+        out.reason = Some(reason);
+    }
+}
+
+async fn ask_once(llm: LlmProfileConfig) -> anyhow::Result<()> {
+    let mut config = llm.into_core();
+    config.idle_timeout_secs = 60;
+    config.retry_for_secs = 0;
+    let provider = OpenAiCompatProvider::new(config)?;
+    let mut stream = provider
+        .complete_stream(CompletionRequest {
+            messages: vec![Message::user("Reply with: ok")],
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: Some(16),
+        })
+        .await?;
+    while let Some(event) = stream.next().await {
+        if matches!(event?, LlmEvent::TextDelta(_) | LlmEvent::ReasoningDelta(_)) {
+            return Ok(());
+        }
+    }
+    bail!("The model sent an empty answer")
 }
 
 fn describe(cfg: &RuckusConfig, profile: Option<&str>, out: &mut AuthStatus) {
@@ -103,6 +161,9 @@ pub fn print_status(status: &AuthStatus, json: bool) -> anyhow::Result<()> {
         "remote:   {}",
         if status.remote { "signed in" } else { "not signed in" }
     );
+    if let Some(answers) = status.answers {
+        println!("answers:  {}", if answers { "yes" } else { "no" });
+    }
     if let Some(reason) = &status.reason {
         println!("reason:   {reason}");
     }

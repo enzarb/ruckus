@@ -196,7 +196,10 @@ impl Agent {
                 max_tokens: None,
             };
 
-            let mut stream = self.llm.complete_stream(request).await?;
+            let mut stream = tokio::select! {
+                _ = cancel_token.cancelled() => return Err(RuckusError::Cancelled),
+                stream = self.llm.complete_stream(request) => stream?,
+            };
             let mut assistant_text = String::new();
             let mut assistant_reasoning = String::new();
             let mut tool_calls: Vec<ToolCall> = Vec::new();

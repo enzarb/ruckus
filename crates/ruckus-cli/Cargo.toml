@@ -13,6 +13,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 clap.workspace = true
 dirs.workspace = true
+futures-util.workspace = true
 reqwest.workspace = true
 rpassword = "7"
 ruckus-a2a.workspace = true
