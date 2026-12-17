@@ -2,8 +2,8 @@ apiVersion: v2
 name: ruckus
 description: Ruckus coding agent remote-control server, SvelteKit web UI, and PGOP PostgreSQL database
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: "0.0.0-dev"
+appVersion: "0.0.0-dev"
 keywords:
   - ruckus
   - coding-agent

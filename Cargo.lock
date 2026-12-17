@@ -1943,7 +1943,7 @@ dependencies = [
 
 [[package]]
 name = "ruckus-a2a"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "async-trait",
  "axum",
@@ -1963,7 +1963,7 @@ dependencies = [
 
 [[package]]
 name = "ruckus-acp"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1982,7 +1982,7 @@ dependencies = [
 
 [[package]]
 name = "ruckus-cli"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2009,7 +2009,7 @@ dependencies = [
 
 [[package]]
 name = "ruckus-core"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2027,7 +2027,7 @@ dependencies = [
 
 [[package]]
 name = "ruckus-server"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "ruckus-tools-local"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "async-trait",
  "globset",
@@ -2078,7 +2078,7 @@ dependencies = [
 
 [[package]]
 name = "ruckus-tools-web"
-version = "0.1.0"
+version = "0.0.0-dev"
 dependencies = [
  "async-trait",
  "reqwest",

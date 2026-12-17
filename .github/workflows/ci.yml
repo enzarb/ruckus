@@ -1,17 +1,31 @@
 name: CI
 
+# Every push to main is tested and built. If it changes something that ships, it is also released:
+# .github/scripts/next-version.sh picks the version, and the vX.Y.Z tag is created last, once
+# everything has been built and published.
 on:
   push:
     branches:
       - main
-    tags:
-      - "v*"
   pull_request:
   workflow_dispatch:
+    inputs:
+      bump:
+        description: "Release from main: auto decides from the changes, the others always release"
+        type: choice
+        options: [auto, patch, minor, major]
+        default: auto
 
+# One run at a time on main, so two runs can't pick the same version.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY_PATH: enzarb.io/enzarb/ruckus
 
 jobs:
   test:
@@ -45,134 +59,160 @@ jobs:
             mise x helm -- helm lint --strict charts/ruckus
           fi
 
+      - name: Version scripts
+        run: |
+          .github/scripts/next-version.test.sh
+          .github/scripts/set-version.sh 1.2.3
+
+  version:
+    name: Pick version
+    runs-on: enzarb
+    outputs:
+      # Empty when this run releases nothing.
+      version: ${{ steps.pick.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Pick version
+        id: pick
+        env:
+          BUMP: ${{ inputs.bump || 'auto' }}
+        run: |
+          VERSION=""
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] && [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            VERSION="$(.github/scripts/next-version.sh "${BUMP}")"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "${VERSION:-No release}" | tee -a "$GITHUB_STEP_SUMMARY"
+
   images:
     name: Build & Push (${{ matrix.component }})
     runs-on: enzarb
-    needs: test
+    needs: [test, version]
     strategy:
       fail-fast: false
       matrix:
         component:
           - server
           - web
+    env:
+      COMPONENT: ${{ matrix.component }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
 
-      - name: Compute image tags
-        id: meta
-        env:
-          COMPONENT: ${{ matrix.component }}
-          GIT_SHA: ${{ github.sha }}
-          REF: ${{ github.ref }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          IMAGE="enzarb.io/enzarb/ruckus/${COMPONENT}"
-          SHORT_SHA="${GIT_SHA:0:7}"
-          TAGS=("${IMAGE}:sha-${SHORT_SHA}")
-
-          if [ "${REF}" = "refs/heads/main" ]; then
-            TAGS+=("${IMAGE}:latest")
-          fi
-
-          if [ "${REF_TYPE}" = "tag" ]; then
-            TAGS+=("${IMAGE}:${REF_NAME}")
-            SEMVER="${REF_NAME#v}"
-            if [ "${SEMVER}" != "${REF_NAME}" ]; then
-              TAGS+=("${IMAGE}:${SEMVER}")
-            fi
-          fi
-
-          {
-            echo "tags<<EOF"
-            printf '%s\n' "${TAGS[@]}"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-          printf 'Computed tags:\n'
-          printf '  - %s\n' "${TAGS[@]}"
+      - name: Stamp version
+        if: needs.version.outputs.version != ''
+        run: .github/scripts/set-version.sh "${VERSION}"
 
       - name: Build container image
-        env:
-          COMPONENT: ${{ matrix.component }}
-          TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          TAG_ARGS=()
-          while IFS= read -r tag; do
-            [ -n "$tag" ] && TAG_ARGS+=(-t "$tag")
-          done <<< "$TAGS"
-
           docker build \
             -f "deploy/docker/${COMPONENT}.Dockerfile" \
-            "${TAG_ARGS[@]}" \
+            -t "${REGISTRY_PATH}/${COMPONENT}:sha-${GITHUB_SHA:0:7}" \
             .
 
       - name: Push container image to enzarb.io
         if: github.event_name != 'pull_request'
-        env:
-          TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          while IFS= read -r tag; do
-            [ -n "$tag" ] && docker push "$tag"
-          done <<< "$TAGS"
+          IMAGE="${REGISTRY_PATH}/${COMPONENT}"
+          docker push "${IMAGE}:sha-${GITHUB_SHA:0:7}"
+          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            docker tag "${IMAGE}:sha-${GITHUB_SHA:0:7}" "${IMAGE}:latest"
+            docker push "${IMAGE}:latest"
+          fi
 
-  chart:
-    name: Package & Push Helm Chart
+  cli:
+    name: Build CLI
     runs-on: enzarb
-    needs: test
+    needs: [test, version]
+    if: needs.version.outputs.version != ''
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
 
-      - name: Package and push OCI Helm chart to enzarb.io
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-          GIT_SHA: ${{ github.sha }}
+      - name: Build the static binary
         run: |
-          HELM_BIN="helm"
-          if ! command -v helm >/dev/null 2>&1; then
-            HELM_BIN="mise x helm -- helm"
-          fi
+          .github/scripts/set-version.sh "${VERSION}"
+          rm -rf dist
+          docker build -f deploy/docker/cli.Dockerfile --output dist .
+          [ "$(dist/ruckus --version)" = "ruckus ${VERSION}" ]
 
-          CA_ARGS=()
-          if [ -f /etc/docker/certs.d/enzarb.io/ca.crt ]; then
-            CA_ARGS=(--ca-file /etc/docker/certs.d/enzarb.io/ca.crt)
-          fi
+          ASSET=ruckus-x86_64-unknown-linux-musl.tar.gz
+          tar -C dist --owner=0 --group=0 -czf "dist/${ASSET}" ruckus
+          cd dist
+          sha256sum "${ASSET}" | tee "${ASSET}.sha256"
 
-          # enzarb.io answers 403 until enzarb has approved the job, which can take a minute or two
-          # (enzarb/enzarb#384).
-          push_chart() {
-            local deadline=$((SECONDS + 180))
-            until $HELM_BIN push "$1" oci://enzarb.io/enzarb/ruckus/charts "${CA_ARGS[@]}"; do
-              if [ "$SECONDS" -ge "$deadline" ]; then
-                echo "Could not push $1 within 3 minutes" >&2
-                return 1
-              fi
-              sleep 5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli
+          path: dist/ruckus-*
+          if-no-files-found: error
+          retention-days: 7
+
+  chart:
+    name: Push commit chart
+    runs-on: enzarb
+    needs: test
+    if: github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Package and push the chart for this commit
+        run: .github/scripts/push-chart.sh "0.0.0-sha.${GITHUB_SHA:0:7}"
+
+  release:
+    name: Release
+    runs-on: enzarb
+    needs: [version, images, cli, chart]
+    if: needs.version.outputs.version != ''
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: cli
+          path: dist
+
+      - name: Tag the images
+        run: |
+          for component in server web; do
+            IMAGE="${REGISTRY_PATH}/${component}"
+            docker pull "${IMAGE}:sha-${GITHUB_SHA:0:7}"
+            for tag in "${VERSION}" "v${VERSION}"; do
+              docker tag "${IMAGE}:sha-${GITHUB_SHA:0:7}" "${IMAGE}:${tag}"
+              docker push "${IMAGE}:${tag}"
             done
-          }
+          done
 
-          BASE_VERSION="$(awk '/^version:/ { print $2; exit }' charts/ruckus/Chart.yaml)"
-          SHORT_SHA="${GIT_SHA:0:7}"
-          mkdir -p /tmp/ruckus-charts
+      - name: Push the chart
+        run: |
+          .github/scripts/set-version.sh "${VERSION}"
+          .github/scripts/push-chart.sh
 
-          if [ "${REF_TYPE}" = "tag" ]; then
-            VERSION="${REF_NAME#v}"
-            $HELM_BIN package charts/ruckus \
-              --version "${VERSION}" \
-              --app-version "${VERSION}" \
-              --destination /tmp/ruckus-charts
-            if [ "${EVENT_NAME}" != "pull_request" ]; then
-              push_chart "/tmp/ruckus-charts/ruckus-${VERSION}.tgz"
-            fi
-          else
-            # Only a tag publishes a plain X.Y.Z, so a pinned version keeps its content.
-            $HELM_BIN package charts/ruckus \
-              --version "${BASE_VERSION}-sha.${SHORT_SHA}" \
-              --destination /tmp/ruckus-charts
-            if [ "${EVENT_NAME}" != "pull_request" ]; then
-              push_chart "/tmp/ruckus-charts/ruckus-${BASE_VERSION}-sha.${SHORT_SHA}.tgz"
-            fi
-          fi
+      # Last, because the tag is what marks this version as taken.
+      - name: Create the tag and GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PREVIOUS="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD)"
+          {
+            echo "## Changes"
+            git log --no-merges --format='- %s (%h)' "${PREVIOUS}..HEAD"
+            echo
+            echo "**Full changelog**: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${PREVIOUS}...v${VERSION}"
+          } > dist/notes.md
+          gh release create "v${VERSION}" \
+            dist/ruckus-x86_64-unknown-linux-musl.tar.gz \
+            dist/ruckus-x86_64-unknown-linux-musl.tar.gz.sha256 \
+            --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" \
+            --title "ruckus ${VERSION}" --notes-file dist/notes.md

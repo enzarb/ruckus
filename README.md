@@ -92,7 +92,17 @@ Ruckus doesn't update itself and sends no telemetry.
 
 ### Releases
 
-Bump `version` in `Cargo.toml`, then push a matching `vX.Y.Z` tag. `.github/workflows/release.yml` publishes a static linux-x64 binary as `ruckus-x86_64-unknown-linux-musl.tar.gz`, with its SHA-256.
+Releases are automatic. When a push to `main` changes something that ships (`crates/`, `web/`, `charts/`, `deploy/docker/` or the Cargo files, not Markdown), CI picks the next version, builds and publishes everything, then creates the `vX.Y.Z` tag and GitHub release. The commit messages since the last release decide the version:
+
+| Commit message | Before 1.0 | From 1.0 |
+| --- | --- | --- |
+| `feat!: …`, or a `BREAKING CHANGE: …` line | minor | major |
+| `feat: …` | minor | minor |
+| anything else | patch | patch |
+
+To force a release, for example to reach 1.0, run the CI workflow by hand on `main` and choose the bump. Don't edit versions: the files on `main` stay at `0.0.0-dev`, and CI stamps the real version into each build.
+
+Each release has a static linux-x64 binary (`ruckus-x86_64-unknown-linux-musl.tar.gz`, with its SHA-256), `server` and `web` images, and the Helm chart, all under the same version. It doesn't deploy anything: `deploy/helmchart.yaml` pins the chart version that runs.
 
 ### Remote Control Server + Web UI
 
