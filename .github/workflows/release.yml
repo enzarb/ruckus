@@ -1,0 +1,44 @@
+name: Release CLI
+
+# A vX.Y.Z tag publishes the static `ruckus` binary as a GitHub release.
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: write
+
+jobs:
+  cli:
+    name: Build & release ruckus
+    runs-on: enzarb
+    env:
+      TAG: ${{ github.ref_name }}
+      ASSET: ruckus-x86_64-unknown-linux-musl.tar.gz
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check that the tag matches the workspace version
+        run: |
+          VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [ "v${VERSION}" != "${TAG}" ]; then
+            echo "Tag ${TAG} does not match workspace version ${VERSION}" >&2
+            exit 1
+          fi
+
+      - name: Build the static binary
+        run: |
+          rm -rf dist
+          docker build -f deploy/docker/cli.Dockerfile --output dist .
+          [ "$(dist/ruckus --version)" = "ruckus ${TAG#v}" ]
+          tar -C dist --owner=0 --group=0 -czf "dist/${ASSET}" ruckus
+          (cd dist && sha256sum "${ASSET}" > "${ASSET}.sha256" && cat "${ASSET}.sha256")
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${TAG}" \
+            "dist/${ASSET}" "dist/${ASSET}.sha256" \
+            --repo "${GITHUB_REPOSITORY}" --verify-tag --title "ruckus ${TAG#v}" --generate-notes

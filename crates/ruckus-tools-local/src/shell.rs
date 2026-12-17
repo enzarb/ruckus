@@ -73,6 +73,7 @@ impl Tool for ShellTool {
             .arg("-c")
             .arg(cmd_str)
             .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
             .output();
 
         let output = tokio::select! {

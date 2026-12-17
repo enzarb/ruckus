@@ -7,7 +7,21 @@ use ruckus_tools_local::LocalToolsConfig;
 use ruckus_tools_web::{WebFetchConfig, WebToolsConfig};
 use serde::{Deserialize, Serialize};
 
+use crate::paths;
+
 pub const PROJECT_CONFIG_FILENAME: &str = "ruckus.toml";
+/// Machine-wide defaults, below the user's own configuration.
+const SYSTEM_CONFIG_PATH: &str = "/etc/ruckus/config.toml";
+
+/// Built-in profile for the myllm gateway, present when `EZ_MYLLM_BASE_URL` is set (enzarb
+/// sandboxes set it). It is the default model there until the user configures another.
+pub const MYLLM_PROFILE: &str = "myllm";
+const MYLLM_PROFILE_TOML: &str = r#"
+[llms.myllm]
+base_url = "${EZ_MYLLM_BASE_URL}"
+api_key = "${MYLLM_API_KEY?}"
+model = "${RUCKUS_MODEL:-inkling2:mini}"
+"#;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -54,6 +68,9 @@ impl Default for AgentSection {
 pub struct LlmProfileConfig {
     pub base_url: String,
     pub api_key: Option<String>,
+    /// The endpoint needs no API key.
+    #[serde(default)]
+    pub no_auth: bool,
     pub model: String,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
@@ -75,6 +92,7 @@ impl Default for LlmProfileConfig {
         Self {
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: None,
+            no_auth: false,
             model: "gpt-4o".to_string(),
             temperature: None,
             max_tokens: None,
@@ -87,6 +105,18 @@ impl Default for LlmProfileConfig {
 }
 
 impl LlmProfileConfig {
+    /// Whether requests can be authenticated, as far as the configuration says.
+    pub fn has_credentials(&self) -> bool {
+        self.no_auth
+            || self.api_key.as_deref().is_some_and(|k| !k.trim().is_empty())
+            || self.extra_headers.iter().any(|(name, value)| {
+                !value.trim().is_empty()
+                    && ["authorization", "x-api-key", "api-key"]
+                        .iter()
+                        .any(|h| name.eq_ignore_ascii_case(h))
+            })
+    }
+
     pub fn into_core(self) -> LlmConfig {
         LlmConfig {
             base_url: self.base_url,
@@ -295,7 +325,7 @@ pub struct ConfigLocations {
 }
 
 pub fn global_config_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("ruckus").join("config.toml"))
+    paths::config_dir().map(|d| d.join("config.toml"))
 }
 
 pub fn project_config_path(workspace: &Path) -> PathBuf {
@@ -304,7 +334,8 @@ pub fn project_config_path(workspace: &Path) -> PathBuf {
 
 /// Load layered TOML configuration:
 /// - If `explicit_path` is provided, loads that single file (erroring if missing).
-/// - Otherwise deep-merges global (`~/.config/ruckus/config.toml`) with project (`<workspace>/ruckus.toml`).
+/// - Otherwise deep-merges system (`/etc/ruckus/config.toml`), global
+///   (`$RUCKUS_CONFIG_DIR/config.toml` or `~/.config/ruckus/config.toml`) and project (`<workspace>/ruckus.toml`).
 /// Interpolates `${VAR}`, `${VAR:-default}`, `${VAR?}`, and `$$` on the active configuration and selected LLM profiles.
 pub fn load_config(
     workspace: &Path,
@@ -329,6 +360,10 @@ pub fn load_config_with_env(
     let project_path = project_config_path(workspace);
     let mut loaded_files = Vec::new();
     let mut merged = toml::Value::Table(toml::map::Map::new());
+    let has_myllm = env_lookup("EZ_MYLLM_BASE_URL").is_some_and(|v| !v.trim().is_empty());
+    if has_myllm {
+        merge_toml(&mut merged, toml::from_str(MYLLM_PROFILE_TOML)?);
+    }
 
     if let Some(path) = explicit_path {
         let raw = std::fs::read_to_string(path)
@@ -338,6 +373,15 @@ pub fn load_config_with_env(
         merge_toml(&mut merged, val);
         loaded_files.push(path.to_path_buf());
     } else {
+        let system_path = Path::new(SYSTEM_CONFIG_PATH);
+        if system_path.exists() {
+            let raw = std::fs::read_to_string(system_path)
+                .with_context(|| format!("Failed to read system config '{SYSTEM_CONFIG_PATH}'"))?;
+            let val: toml::Value = toml::from_str(&raw)
+                .with_context(|| format!("Failed to parse TOML in '{SYSTEM_CONFIG_PATH}'"))?;
+            merge_toml(&mut merged, val);
+            loaded_files.push(system_path.to_path_buf());
+        }
         if let Some(gp) = &global_path
             && gp.exists()
         {
@@ -356,6 +400,13 @@ pub fn load_config_with_env(
             merge_toml(&mut merged, val);
             loaded_files.push(project_path.clone());
         }
+    }
+
+    if has_myllm && !names_a_default_llm(&merged) {
+        merge_toml(
+            &mut merged,
+            toml::from_str(&format!("[agent]\ndefault_llm = \"{MYLLM_PROFILE}\""))?,
+        );
     }
 
     // Determine active LLM profile(s) before interpolating `[llms.*]` so unset secrets
@@ -415,6 +466,12 @@ pub fn load_config_with_env(
         cfg,
         ConfigLocations { loaded_files },
     ))
+}
+
+/// Whether the configuration files choose a default model themselves.
+fn names_a_default_llm(merged: &toml::Value) -> bool {
+    let has = |table: &str, key: &str| merged.get(table).and_then(|t| t.get(key)).is_some();
+    has("agent", "default_llm") || has("llms", "default") || merged.get("llm").is_some()
 }
 
 impl RuckusConfig {
@@ -626,6 +683,9 @@ fn validate_var_name(var: &str, key_path: &str) -> anyhow::Result<()> {
 /// Set a dotted key (e.g. `llms.default.model` or `tools.local.require_shell_approval`) in a TOML file,
 /// preserving `${VAR}` interpolation syntax verbatim on disk.
 pub fn set_dotted_key(path: &Path, dotted_key: &str, raw_value: &str) -> anyhow::Result<()> {
+    // The per-user file may hold keys and be shared; a project's file belongs to its repository.
+    let per_user = global_config_path().as_deref() == Some(path);
+    let _lock = per_user.then(|| paths::lock_for(path)).transpose()?;
     let mut root: toml::Value = if path.exists() {
         let raw = std::fs::read_to_string(path)?;
         toml::from_str(&raw)?
@@ -654,10 +714,45 @@ pub fn set_dotted_key(path: &Path, dotted_key: &str, raw_value: &str) -> anyhow:
         .ok_or_else(|| anyhow::anyhow!("Target parent for '{last}' is not a TOML table"))?;
     tbl.insert(last.to_string(), parsed_val);
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, toml::to_string_pretty(&root)?)?;
+    paths::write_atomic(path, toml::to_string_pretty(&root)?.as_bytes(), per_user)?;
+    Ok(())
+}
+
+/// Save an LLM profile in the per-user config file and make it the default. Values are stored
+/// literally (a `$` is escaped), so a key is never taken for an interpolation.
+pub fn store_llm_profile(
+    path: &Path,
+    name: &str,
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+) -> anyhow::Result<()> {
+    let _lock = paths::lock_for(path)?;
+    let mut root = if path.exists() {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read '{}'", path.display()))?;
+        toml::from_str(&raw)
+            .with_context(|| format!("Failed to parse TOML in '{}'", path.display()))?
+    } else {
+        toml::Value::Table(toml::map::Map::new())
+    };
+
+    let literal = |s: &str| toml::Value::String(s.replace('$', "$$"));
+    let mut profile = toml::map::Map::new();
+    profile.insert("base_url".into(), literal(base_url));
+    profile.insert("model".into(), literal(model));
+    profile.insert("api_key".into(), literal(api_key.unwrap_or_default()));
+    profile.insert("no_auth".into(), toml::Value::Boolean(api_key.is_none()));
+
+    let nest = |key: &str, value: toml::Value| {
+        let mut table = toml::map::Map::new();
+        table.insert(key.to_string(), value);
+        toml::Value::Table(table)
+    };
+    merge_toml(&mut root, nest("llms", nest(name, toml::Value::Table(profile))));
+    merge_toml(&mut root, nest("agent", nest("default_llm", literal(name))));
+
+    paths::write_atomic(path, toml::to_string_pretty(&root)?.as_bytes(), true)?;
     Ok(())
 }
 
@@ -868,6 +963,36 @@ tavily_api_key = "${TAVILY_KEY?}"
         let err = load_config_with_env(dir.path(), Some(&proj), Some("unused_cloud"), &lookup)
             .unwrap_err();
         assert!(err.to_string().contains("MUST_NOT_FAIL_WHEN_UNUSED"));
+    }
+
+    #[test]
+    fn myllm_is_the_default_only_until_the_user_picks_a_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let env: HashMap<&str, &str> = HashMap::from([
+            ("EZ_MYLLM_BASE_URL", "http://gateway.test/v1"),
+            ("MYLLM_API_KEY", "k"),
+        ]);
+        let lookup = |k: &str| env.get(k).map(|s| (*s).to_string());
+
+        std::fs::write(&path, "").unwrap();
+        let (cfg, _) = load_config_with_env(dir.path(), Some(&path), None, &lookup).unwrap();
+        let llm = cfg.resolve_llm_profile(None).unwrap();
+        assert_eq!(cfg.agent.default_llm, MYLLM_PROFILE);
+        assert_eq!(llm.base_url, "http://gateway.test/v1");
+        assert!(llm.has_credentials());
+
+        store_llm_profile(&path, "default", "https://api.test/v1", "m", Some("a$b${X}")).unwrap();
+        let (cfg, _) = load_config_with_env(dir.path(), Some(&path), None, &lookup).unwrap();
+        let llm = cfg.resolve_llm_profile(None).unwrap();
+        assert_eq!(llm.base_url, "https://api.test/v1");
+        assert_eq!(llm.api_key.as_deref(), Some("a$b${X}"));
+
+        // Without the gateway, nothing changes.
+        std::fs::write(&path, "").unwrap();
+        let (cfg, _) = load_config_with_env(dir.path(), Some(&path), None, &|_| None).unwrap();
+        assert_eq!(cfg.agent.default_llm, "default");
+        assert!(!cfg.llms.contains_key(MYLLM_PROFILE));
     }
 
     #[test]

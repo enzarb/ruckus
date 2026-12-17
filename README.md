@@ -67,6 +67,29 @@ cargo run -p ruckus-cli -- run "Inspect Cargo.toml and summarize the workspace"
 cargo run -p ruckus-cli -- acp
 ```
 
+### Headless runs & model access
+
+```bash
+# Never asks anything; exits non-zero on failure. Text after `--` is never read as a flag.
+ruckus run --headless --auto-approve -- "$PROMPT"
+echo "$PROMPT" | ruckus run --headless --auto-approve -
+
+ruckus auth login            # save an endpoint, model and API key (asked without echo)
+ruckus auth status --json    # exit 0 if the model is usable, 1 if not; makes no network call
+```
+
+`ruckus auth` is about the model. `ruckus login` signs in to a `ruckus-server` for remote control.
+
+- `RUCKUS_CONFIG_DIR` — directory for `config.toml` and `credentials.json` (default `~/.config/ruckus`). `/etc/ruckus/config.toml` holds machine-wide defaults below it.
+- `RUCKUS_OSC7501=on` — report activity to the terminal (`ESC ] 7501 ; working|waiting|done|failed BEL`) from `chat` and `run`.
+- `EZ_MYLLM_BASE_URL`, `MYLLM_API_KEY` — when the first is set, as in enzarb sandboxes, a built-in `myllm` profile is the default until another model is configured.
+
+Ruckus doesn't update itself and sends no telemetry.
+
+### Releases
+
+Bump `version` in `Cargo.toml`, then push a matching `vX.Y.Z` tag. `.github/workflows/release.yml` publishes a static linux-x64 binary as `ruckus-x86_64-unknown-linux-musl.tar.gz`, with its SHA-256.
+
 ### Remote Control Server + Web UI
 
 #### Option A: Kubernetes via Helm (`charts/ruckus` & `HelmChart` CR)

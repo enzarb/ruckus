@@ -1,9 +1,13 @@
+mod activity;
 mod auth;
 mod config;
+mod model_auth;
+mod paths;
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -13,15 +17,17 @@ use ruckus_acp::{AcpAgentAdapter, AcpPermissionBridge, UplinkConfig, connect_upl
 use ruckus_core::{
     Agent, AgentConfig, AgentEvent, AutoApproveHandler, InMemorySessionStore, LlmProvider,
     OpenAiCompatProvider, PermissionDecision, PermissionHandler, PermissionRequest,
-    SubagentManager, ToolRegistry, register_subagent_tools,
+    SubagentManager, SubagentState, ToolRegistry, register_subagent_tools,
 };
 use ruckus_tools_local::register_local_tools;
 use ruckus_tools_web::register_web_tools;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
+use crate::activity::{Activity, ActivityReporter};
 use crate::config::{
     RuckusConfig, default_template_toml, global_config_path, load_config, project_config_path,
     set_dotted_key,
@@ -31,35 +37,35 @@ use crate::config::{
 #[command(name = "ruckus", version, about = "Ruckus coding agent CLI")]
 struct Cli {
     /// Explicit path to a TOML config file (overrides global + project discovery)
-    #[arg(long, env = "RUCKUS_CONFIG")]
+    #[arg(long, global = true, env = "RUCKUS_CONFIG")]
     config: Option<PathBuf>,
 
     /// Named LLM profile from [llms.<name>] in config.toml
-    #[arg(long, env = "RUCKUS_PROFILE")]
+    #[arg(long, global = true, env = "RUCKUS_PROFILE")]
     profile: Option<String>,
 
     /// Override OpenAI-compatible API base URL
-    #[arg(long)]
+    #[arg(long, global = true)]
     base_url: Option<String>,
 
     /// Override API key for the OpenAI-compatible provider
-    #[arg(long)]
+    #[arg(long, global = true)]
     api_key: Option<String>,
 
     /// Override model name
-    #[arg(long)]
+    #[arg(long, global = true)]
     model: Option<String>,
 
     /// Workspace directory root
-    #[arg(long, default_value = ".")]
+    #[arg(long, global = true, default_value = ".")]
     workspace: PathBuf,
 
     /// Override agent display name
-    #[arg(long, env = "RUCKUS_AGENT_NAME")]
+    #[arg(long, global = true, env = "RUCKUS_AGENT_NAME")]
     name: Option<String>,
 
     /// Auto-approve tool calls without interactive confirmation
-    #[arg(long, default_value_t = false)]
+    #[arg(long, global = true, default_value_t = false)]
     auto_approve: bool,
 
     #[command(subcommand)]
@@ -72,8 +78,16 @@ enum Commands {
     Chat,
     /// Execute a single prompt and exit
     Run {
-        /// Prompt text
+        /// Prompt text, or `-` to read it from stdin. Put `--` before text that may start with `-`
         prompt: String,
+        /// Never ask anything: tool calls that need approval are denied unless --auto-approve is set
+        #[arg(long, default_value_t = false)]
+        headless: bool,
+    },
+    /// Check or set up access to a model
+    Auth {
+        #[command(subcommand)]
+        action: AuthAction,
     },
     /// Run as an Agent Client Protocol (ACP) agent over stdio
     Acp,
@@ -96,6 +110,25 @@ enum Commands {
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthAction {
+    /// Show whether the selected model is usable (exit 0) or not (exit 1), without calling it
+    Status {
+        /// Print one line of JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Save an OpenAI-compatible endpoint, model and API key as the default profile
+    Login {
+        /// Read the API key from stdin instead of prompting for it
+        #[arg(long, default_value_t = false)]
+        api_key_stdin: bool,
+        /// The endpoint needs no API key
+        #[arg(long, default_value_t = false, conflicts_with = "api_key_stdin")]
+        no_auth: bool,
     },
 }
 
@@ -132,13 +165,28 @@ enum ConfigAction {
     },
 }
 
-struct TerminalPermissionHandler;
+struct TerminalPermissionHandler {
+    activity: Arc<ActivityReporter>,
+}
+
+/// Denies what would need an answer, for runs with nobody to ask.
+struct HeadlessPermissionHandler;
+
+#[async_trait]
+impl PermissionHandler for HeadlessPermissionHandler {
+    async fn check(&self, _req: PermissionRequest) -> PermissionDecision {
+        PermissionDecision::Deny(Some(
+            "Approval is needed, and this is a headless run without --auto-approve".to_string(),
+        ))
+    }
+}
 
 #[async_trait]
 impl PermissionHandler for TerminalPermissionHandler {
     async fn check(&self, req: PermissionRequest) -> PermissionDecision {
         let desc = req.description.clone();
         let tool = req.tool_name.clone();
+        self.activity.set(Activity::Waiting);
         let approved = tokio::task::spawn_blocking(move || {
             eprint!("\n[Approval required] {tool}: {desc}\nAllow? [y/N]: ");
             let _ = io::stderr().flush();
@@ -151,6 +199,7 @@ impl PermissionHandler for TerminalPermissionHandler {
         })
         .await
         .unwrap_or(false);
+        self.activity.set(Activity::Working);
 
         if approved {
             PermissionDecision::Allow
@@ -283,6 +332,9 @@ async fn main() -> anyhow::Result<()> {
     if let Commands::Config { action } = &cli.command {
         return handle_config_cmd(&cli, action);
     }
+    if let Commands::Auth { action } = &cli.command {
+        return handle_auth_cmd(&cli, action);
+    }
 
     let (cfg, _locs) = load_config(
         &cli.workspace,
@@ -290,6 +342,8 @@ async fn main() -> anyhow::Result<()> {
         cli.profile.as_deref(),
     )?;
     let effective_auto_approve = cli.auto_approve || cfg.agent.auto_approve;
+
+    let activity = Arc::new(ActivityReporter::from_env());
 
     match &cli.command {
         Commands::Login { server } => {
@@ -304,26 +358,50 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or("ruckus-cli");
             auth::run_device_login(&server_url, client_name).await?;
         }
-        Commands::Run { prompt } => {
+        Commands::Run { prompt, headless } => {
+            let prompt = if prompt == "-" {
+                let mut text = String::new();
+                io::stdin().read_to_string(&mut text)?;
+                text
+            } else {
+                prompt.clone()
+            };
+            anyhow::ensure!(!prompt.trim().is_empty(), "The prompt is empty");
             let perms: Arc<dyn PermissionHandler> = if effective_auto_approve {
                 Arc::new(AutoApproveHandler)
+            } else if *headless {
+                Arc::new(HeadlessPermissionHandler)
             } else {
-                Arc::new(TerminalPermissionHandler)
+                Arc::new(TerminalPermissionHandler {
+                    activity: activity.clone(),
+                })
             };
             let (agent, _subagents, _model) = build_agent(&cli, &cfg, perms, None)?;
             let session = agent.create_session().await?;
-            let printer = spawn_event_printer(agent.subscribe());
-            let _outcome = agent
-                .prompt(&session.id, prompt.clone(), CancellationToken::new())
-                .await?;
+            let stop = CancellationToken::new();
+            let printer = spawn_event_printer(agent.subscribe(), stop.clone());
+            activity.set(Activity::Working);
+            let result = agent
+                .prompt(&session.id, prompt, CancellationToken::new())
+                .await;
+            // Let the printer write everything the turn produced before leaving.
+            stop.cancel();
+            let _ = printer.await;
             println!();
-            printer.abort();
+            activity.set(if result.is_ok() {
+                Activity::Done
+            } else {
+                Activity::Failed
+            });
+            result?;
         }
         Commands::Chat => {
             let perms: Arc<dyn PermissionHandler> = if effective_auto_approve {
                 Arc::new(AutoApproveHandler)
             } else {
-                Arc::new(TerminalPermissionHandler)
+                Arc::new(TerminalPermissionHandler {
+                    activity: activity.clone(),
+                })
             };
             let (agent, subagents, active_model) = build_agent(&cli, &cfg, perms, None)?;
             let session = agent.create_session().await?;
@@ -333,7 +411,15 @@ async fn main() -> anyhow::Result<()> {
                 agent.config().workspace_root.display()
             );
 
-            let _printer = spawn_event_printer(agent.subscribe());
+            let _printer = spawn_event_printer(agent.subscribe(), CancellationToken::new());
+            let in_turn = Arc::new(AtomicBool::new(false));
+            spawn_subagent_watcher(
+                agent.subscribe(),
+                subagents.clone(),
+                in_turn.clone(),
+                activity.clone(),
+            );
+            activity.set(Activity::Done);
             let stdin = BufReader::new(tokio::io::stdin());
             let mut lines = stdin.lines();
             loop {
@@ -356,13 +442,23 @@ async fn main() -> anyhow::Result<()> {
                     );
                     continue;
                 }
-                if let Err(e) = agent
+                in_turn.store(true, Ordering::SeqCst);
+                activity.set(Activity::Working);
+                let result = agent
                     .prompt(&session.id, trimmed.to_string(), CancellationToken::new())
-                    .await
-                {
+                    .await;
+                if let Err(e) = &result {
                     eprintln!("\n[error] {e}");
                 }
                 println!();
+                in_turn.store(false, Ordering::SeqCst);
+                if !subagents_running(&subagents) {
+                    activity.set(if result.is_ok() {
+                        Activity::Done
+                    } else {
+                        Activity::Failed
+                    });
+                }
             }
         }
         Commands::Acp => {
@@ -437,10 +533,66 @@ async fn main() -> anyhow::Result<()> {
             )
             .await?;
         }
-        Commands::Config { .. } => unreachable!(),
+        Commands::Auth { .. } | Commands::Config { .. } => unreachable!(),
     }
 
     Ok(())
+}
+
+fn subagents_running(subagents: &SubagentManager) -> bool {
+    subagents
+        .list()
+        .iter()
+        .any(|s| s.state == SubagentState::Running)
+}
+
+/// Report idle once the last subagent that outlived its turn has finished.
+fn spawn_subagent_watcher(
+    mut rx: broadcast::Receiver<AgentEvent>,
+    subagents: Arc<SubagentManager>,
+    in_turn: Arc<AtomicBool>,
+    activity: Arc<ActivityReporter>,
+) {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(AgentEvent::SubagentStatusChanged { .. }) | Err(RecvError::Lagged(_)) => {
+                    if !in_turn.load(Ordering::SeqCst) && !subagents_running(&subagents) {
+                        activity.set(Activity::Done);
+                    }
+                }
+                Ok(_) => {}
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+fn handle_auth_cmd(cli: &Cli, action: &AuthAction) -> anyhow::Result<()> {
+    match action {
+        AuthAction::Status { json } => {
+            let status = model_auth::status(
+                &cli.workspace,
+                cli.config.as_deref(),
+                cli.profile.as_deref(),
+            );
+            model_auth::print_status(&status, *json)?;
+            if !status.usable {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        AuthAction::Login {
+            api_key_stdin,
+            no_auth,
+        } => model_auth::login(model_auth::LoginOptions {
+            profile: cli.profile.as_deref(),
+            base_url: cli.base_url.as_deref(),
+            model: cli.model.as_deref(),
+            api_key_stdin: *api_key_stdin,
+            no_auth: *no_auth,
+        }),
+    }
 }
 
 fn handle_config_cmd(cli: &Cli, action: &ConfigAction) -> anyhow::Result<()> {
@@ -461,7 +613,7 @@ fn handle_config_cmd(cli: &Cli, action: &ConfigAction) -> anyhow::Result<()> {
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&target, default_template_toml())?;
+            paths::write_atomic(&target, default_template_toml().as_bytes(), !*project)?;
             println!("Wrote starter configuration to {}", target.display());
             Ok(())
         }
@@ -563,10 +715,24 @@ fn http_to_ws_uplink(base: &str) -> anyhow::Result<String> {
     Ok(url.to_string())
 }
 
-fn spawn_event_printer(mut rx: broadcast::Receiver<AgentEvent>) -> tokio::task::JoinHandle<()> {
+/// Print agent events until the channel closes, or until `stop` once everything queued is printed.
+fn spawn_event_printer(
+    mut rx: broadcast::Receiver<AgentEvent>,
+    stop: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut in_reasoning = false;
-        while let Ok(ev) = rx.recv().await {
+        loop {
+            let ev = tokio::select! {
+                biased;
+                ev = rx.recv() => ev,
+                _ = stop.cancelled() => break,
+            };
+            let ev = match ev {
+                Ok(ev) => ev,
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            };
             match ev {
                 AgentEvent::ReasoningDelta { delta, .. } => {
                     if !in_reasoning {

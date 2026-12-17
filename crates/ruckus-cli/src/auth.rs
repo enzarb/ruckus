@@ -5,6 +5,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::paths;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CredentialsFile {
     pub servers: HashMap<String, ServerCredential>,
@@ -17,9 +19,18 @@ pub struct ServerCredential {
 }
 
 fn creds_path() -> anyhow::Result<PathBuf> {
-    let base = dirs::config_dir()
+    let base = paths::config_dir()
         .ok_or_else(|| anyhow::anyhow!("Could not determine user config directory"))?;
-    Ok(base.join("ruckus").join("credentials.json"))
+    Ok(base.join("credentials.json"))
+}
+
+/// Whether a token for any ruckus-server is saved.
+pub fn has_any_token() -> bool {
+    creds_path()
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str::<CredentialsFile>(&raw).ok())
+        .is_some_and(|file| !file.servers.is_empty())
 }
 
 pub fn load_token(server_url: &str) -> Option<String> {
@@ -35,9 +46,7 @@ pub fn load_token(server_url: &str) -> Option<String> {
 pub fn save_token(server_url: &str, token: &str) -> anyhow::Result<PathBuf> {
     let normalized = server_url.trim_end_matches('/').to_string();
     let path = creds_path()?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let _lock = paths::lock_for(&path)?;
     let mut file: CredentialsFile = std::fs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -50,13 +59,7 @@ pub fn save_token(server_url: &str, token: &str) -> anyhow::Result<PathBuf> {
         },
     );
     let json = serde_json::to_string_pretty(&file)?;
-    std::fs::write(&path, json)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    paths::write_atomic(&path, json.as_bytes(), true)?;
     Ok(path)
 }
 
