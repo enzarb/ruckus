@@ -72,6 +72,8 @@ pub struct LlmProfileConfig {
     #[serde(default)]
     pub no_auth: bool,
     pub model: String,
+    /// Give up when the endpoint sends nothing for this many seconds (0 = wait forever).
+    pub idle_timeout_secs: u64,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     #[serde(default)]
@@ -94,6 +96,7 @@ impl Default for LlmProfileConfig {
             api_key: None,
             no_auth: false,
             model: "gpt-4o".to_string(),
+            idle_timeout_secs: ruckus_core::llm::default_idle_timeout_secs(),
             temperature: None,
             max_tokens: None,
             extra_headers: BTreeMap::new(),
@@ -122,6 +125,7 @@ impl LlmProfileConfig {
             base_url: self.base_url,
             api_key: non_empty(self.api_key),
             model: self.model,
+            idle_timeout_secs: self.idle_timeout_secs,
             temperature: self.temperature,
             max_tokens: self.max_tokens,
             extra_headers: self.extra_headers.into_iter().collect(),
@@ -940,6 +944,8 @@ default_llm = "default"
 base_url = "${OPENAI_BASE_URL:-https://api.openai.com/v1}"
 api_key = "${OPENAI_API_KEY?}"
 model = "${RUCKUS_MODEL:-gpt-4o}"
+# Give up when the model sends nothing for this long, including while it loads (0 = never)
+# idle_timeout_secs = 300
 # temperature = 0.2
 # max_tokens = 8192
 

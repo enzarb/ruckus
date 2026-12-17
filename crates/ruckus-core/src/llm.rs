@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
@@ -21,6 +22,10 @@ pub struct LlmConfig {
     pub base_url: String,
     pub api_key: Option<String>,
     pub model: String,
+    /// Give up when the endpoint sends nothing for this long; 0 waits forever. It covers loading
+    /// the model before the first token, but not the length of an answer that keeps streaming.
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
@@ -35,12 +40,17 @@ pub struct LlmConfig {
     pub extra_body: HashMap<String, Value>,
 }
 
+pub const fn default_idle_timeout_secs() -> u64 {
+    300
+}
+
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: None,
             model: "gpt-4o".to_string(),
+            idle_timeout_secs: default_idle_timeout_secs(),
             temperature: None,
             max_tokens: None,
             extra_headers: HashMap::new(),
@@ -100,9 +110,13 @@ impl OpenAiCompatProvider {
             headers.insert(name, val);
         }
 
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .default_headers(headers)
-            .build()?;
+            .connect_timeout(Duration::from_secs(30));
+        if config.idle_timeout_secs > 0 {
+            builder = builder.read_timeout(Duration::from_secs(config.idle_timeout_secs));
+        }
+        let client = builder.build()?;
         Ok(Self { client, config })
     }
 
@@ -292,7 +306,8 @@ impl LlmProvider for OpenAiCompatProvider {
             .post(self.endpoint())
             .json(&payload)
             .send()
-            .await?;
+            .await
+            .map_err(|e| request_error(e, self.config.idle_timeout_secs))?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -305,6 +320,7 @@ impl LlmProvider for OpenAiCompatProvider {
         let parse_think = self.config.thinking.parse_inline_tags;
         let parse_inline_tools = self.config.tool_call_format.parse_inline_tool_calls();
         let tools_snapshot = request.tools;
+        let idle_timeout_secs = self.config.idle_timeout_secs;
 
         let mut byte_stream = resp.bytes_stream();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<LlmEvent>>(64);
@@ -312,17 +328,17 @@ impl LlmProvider for OpenAiCompatProvider {
         tokio::spawn(async move {
             let mut parser =
                 SseAccumulator::new(parse_think, parse_inline_tools, &tools_snapshot);
-            let mut buffer = String::new();
+            // Bytes, because a chunk can end in the middle of a character.
+            let mut buffer: Vec<u8> = Vec::new();
 
             while let Some(chunk_res) = byte_stream.next().await {
                 match chunk_res {
                     Ok(bytes) => {
-                        let text = String::from_utf8_lossy(&bytes);
-                        buffer.push_str(&text);
-                        while let Some(pos) = buffer.find('\n') {
-                            let line = buffer[..pos].trim_end_matches('\r').to_string();
-                            buffer.drain(..=pos);
-                            for ev in parser.feed_line(&line) {
+                        buffer.extend_from_slice(&bytes);
+                        while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
+                            let raw: Vec<u8> = buffer.drain(..=pos).collect();
+                            let line = String::from_utf8_lossy(&raw);
+                            for ev in parser.feed_line(line.trim_end_matches(['\r', '\n'])) {
                                 if tx.send(ev).await.is_err() {
                                     return;
                                 }
@@ -330,14 +346,15 @@ impl LlmProvider for OpenAiCompatProvider {
                         }
                     }
                     Err(e) => {
-                        let _ = tx.send(Err(RuckusError::Http(e))).await;
+                        let _ = tx.send(Err(request_error(e, idle_timeout_secs))).await;
                         return;
                     }
                 }
             }
 
-            if !buffer.trim().is_empty() {
-                for ev in parser.feed_line(buffer.trim()) {
+            let rest = String::from_utf8_lossy(&buffer);
+            if !rest.trim().is_empty() {
+                for ev in parser.feed_line(rest.trim()) {
                     if tx.send(ev).await.is_err() {
                         return;
                     }
@@ -355,6 +372,16 @@ impl LlmProvider for OpenAiCompatProvider {
             rx.recv().await.map(|item| (item, rx))
         });
         Ok(Box::pin(stream))
+    }
+}
+
+fn request_error(error: reqwest::Error, idle_timeout_secs: u64) -> RuckusError {
+    if error.is_timeout() && !error.is_connect() {
+        RuckusError::Llm(format!(
+            "The model sent nothing for {idle_timeout_secs} seconds (idle_timeout_secs)"
+        ))
+    } else {
+        RuckusError::Http(error)
     }
 }
 
@@ -756,5 +783,81 @@ mod tests {
                 .unwrap()
                 .contains("<tool_response>")
         );
+    }
+
+    /// Serve one HTTP response in the given pieces, pausing after each, and return its base URL.
+    async fn serve(pieces: Vec<Vec<u8>>, pause: Duration) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 16384];
+            let _ = socket.read(&mut request).await;
+            for piece in pieces {
+                let _ = socket.write_all(&piece).await;
+                let _ = socket.flush().await;
+                tokio::time::sleep(pause).await;
+            }
+        });
+        url
+    }
+
+    async fn collect(base_url: String, idle_timeout_secs: u64) -> Result<String> {
+        let provider = OpenAiCompatProvider::new(LlmConfig {
+            base_url,
+            idle_timeout_secs,
+            ..Default::default()
+        })?;
+        let mut stream = provider
+            .complete_stream(CompletionRequest {
+                messages: vec![Message::user("hi")],
+                tools: vec![],
+                temperature: None,
+                max_tokens: None,
+            })
+            .await?;
+        let mut text = String::new();
+        while let Some(event) = stream.next().await {
+            if let LlmEvent::TextDelta(delta) = event? {
+                text.push_str(&delta);
+            }
+        }
+        Ok(text)
+    }
+
+    const HEAD: &[u8] =
+        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn a_silent_model_times_out() {
+        // Before the response starts.
+        let url = serve(vec![vec![]], Duration::from_secs(30)).await;
+        let error = collect(url, 1).await.unwrap_err().to_string();
+        assert!(error.contains("sent nothing for 1 seconds"), "{error}");
+
+        // In the middle of an answer.
+        let first = b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n".to_vec();
+        let url = serve(vec![[HEAD, &first].concat()], Duration::from_secs(30)).await;
+        let error = collect(url, 1).await.unwrap_err().to_string();
+        assert!(error.contains("sent nothing for 1 seconds"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_slow_answer_that_keeps_streaming_is_not_cut_off() {
+        let delta = b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n".to_vec();
+        let mut pieces = vec![HEAD.to_vec()];
+        pieces.extend(std::iter::repeat_n(delta, 4));
+        let url = serve(pieces, Duration::from_millis(400)).await;
+        assert_eq!(collect(url, 1).await.unwrap(), "aaaa");
+    }
+
+    #[tokio::test]
+    async fn characters_split_across_chunks_survive() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"héllo 🦀\"}}]}\n\n";
+        let mut pieces = vec![HEAD.to_vec()];
+        pieces.extend(body.as_bytes().chunks(1).map(<[u8]>::to_vec));
+        let url = serve(pieces, Duration::from_millis(2)).await;
+        assert_eq!(collect(url, 5).await.unwrap(), "héllo 🦀");
     }
 }
