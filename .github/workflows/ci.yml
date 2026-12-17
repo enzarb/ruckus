@@ -141,6 +141,19 @@ jobs:
             CA_ARGS=(--ca-file /etc/docker/certs.d/enzarb.io/ca.crt)
           fi
 
+          # enzarb.io answers 403 until enzarb has approved the job, which can take a minute or two
+          # (enzarb/enzarb#384).
+          push_chart() {
+            local deadline=$((SECONDS + 180))
+            until $HELM_BIN push "$1" oci://enzarb.io/enzarb/ruckus/charts "${CA_ARGS[@]}"; do
+              if [ "$SECONDS" -ge "$deadline" ]; then
+                echo "Could not push $1 within 3 minutes" >&2
+                return 1
+              fi
+              sleep 5
+            done
+          }
+
           BASE_VERSION="$(awk '/^version:/ { print $2; exit }' charts/ruckus/Chart.yaml)"
           SHORT_SHA="${GIT_SHA:0:7}"
           mkdir -p /tmp/ruckus-charts
@@ -152,8 +165,7 @@ jobs:
               --app-version "${VERSION}" \
               --destination /tmp/ruckus-charts
             if [ "${EVENT_NAME}" != "pull_request" ]; then
-              $HELM_BIN push "/tmp/ruckus-charts/ruckus-${VERSION}.tgz" \
-                oci://enzarb.io/enzarb/ruckus/charts "${CA_ARGS[@]}"
+              push_chart "/tmp/ruckus-charts/ruckus-${VERSION}.tgz"
             fi
           else
             # Only a tag publishes a plain X.Y.Z, so a pinned version keeps its content.
@@ -161,7 +173,6 @@ jobs:
               --version "${BASE_VERSION}-sha.${SHORT_SHA}" \
               --destination /tmp/ruckus-charts
             if [ "${EVENT_NAME}" != "pull_request" ]; then
-              $HELM_BIN push "/tmp/ruckus-charts/ruckus-${BASE_VERSION}-sha.${SHORT_SHA}.tgz" \
-                oci://enzarb.io/enzarb/ruckus/charts "${CA_ARGS[@]}"
+              push_chart "/tmp/ruckus-charts/ruckus-${BASE_VERSION}-sha.${SHORT_SHA}.tgz"
             fi
           fi
