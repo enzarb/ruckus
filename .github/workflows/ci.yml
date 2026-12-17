@@ -156,18 +156,12 @@ jobs:
                 oci://enzarb.io/enzarb/ruckus/charts "${CA_ARGS[@]}"
             fi
           else
-            $HELM_BIN package charts/ruckus \
-              --version "${BASE_VERSION}" \
-              --destination /tmp/ruckus-charts
+            # Only a tag publishes a plain X.Y.Z, so a pinned version keeps its content.
             $HELM_BIN package charts/ruckus \
               --version "${BASE_VERSION}-sha.${SHORT_SHA}" \
               --destination /tmp/ruckus-charts
             if [ "${EVENT_NAME}" != "pull_request" ]; then
               $HELM_BIN push "/tmp/ruckus-charts/ruckus-${BASE_VERSION}-sha.${SHORT_SHA}.tgz" \
                 oci://enzarb.io/enzarb/ruckus/charts "${CA_ARGS[@]}"
-              if [ "${REF}" = "refs/heads/main" ]; then
-                $HELM_BIN push "/tmp/ruckus-charts/ruckus-${BASE_VERSION}.tgz" \
-                  oci://enzarb.io/enzarb/ruckus/charts "${CA_ARGS[@]}"
-              fi
             fi
           fi
