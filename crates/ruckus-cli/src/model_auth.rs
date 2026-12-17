@@ -25,7 +25,12 @@ pub struct AuthStatus {
 }
 
 /// Work out the status from configuration alone: nothing is sent over the network.
-pub fn status(workspace: &Path, explicit: Option<&Path>, profile: Option<&str>) -> AuthStatus {
+pub fn status(
+    workspace: &Path,
+    explicit: Option<&Path>,
+    profile: Option<&str>,
+    trust_project: bool,
+) -> AuthStatus {
     let mut out = AuthStatus {
         usable: false,
         profile: profile.map(str::to_string),
@@ -35,7 +40,7 @@ pub fn status(workspace: &Path, explicit: Option<&Path>, profile: Option<&str>) 
         remote: false,
     };
     // Only the outermost message is shown: a TOML error's source can quote the line with a key.
-    let cfg = match load_config(workspace, explicit, profile) {
+    let cfg = match load_config(workspace, explicit, profile, trust_project) {
         Ok((cfg, _)) => cfg,
         Err(e) => {
             out.reason = Some(e.to_string());
@@ -181,7 +186,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, toml).unwrap();
-        (status(dir.path(), Some(&path), None), dir)
+        (status(dir.path(), Some(&path), None, false), dir)
     }
 
     #[test]

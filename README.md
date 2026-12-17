@@ -41,7 +41,7 @@ mise run dev:web
 
 ### Local CLI, TOML Configuration & ACP
 
-Ruckus layers `~/.config/ruckus/config.toml` (global) with optional `./ruckus.toml` (project override), or loads an explicit file via `--config <path>`. TOML string values support environment variable interpolation:
+Ruckus layers `~/.config/ruckus/config.toml` (global) with optional `./ruckus.toml` (project settings), or loads an explicit file via `--config <path>`. TOML string values support environment variable interpolation:
 
 - `${VAR}` — required (errors with the exact config key path if unset or empty)
 - `${VAR:-default}` — fallback value when unset or empty
@@ -49,7 +49,7 @@ Ruckus layers `~/.config/ruckus/config.toml` (global) with optional `./ruckus.to
 - `$$` — literal `$`
 
 ```bash
-# Generate a documented starter config (~/.config/ruckus/config.toml or ./ruckus.toml with --project)
+# Generate a documented starter config in ~/.config/ruckus/config.toml (or ./ruckus.toml with --project)
 cargo run -p ruckus-cli -- config init
 cargo run -p ruckus-cli -- config set llms.default.api_key '${OPENAI_API_KEY}'
 cargo run -p ruckus-cli -- config show
@@ -66,6 +66,10 @@ cargo run -p ruckus-cli -- run "Inspect Cargo.toml and summarize the workspace"
 # Run as an ACP stdio agent (for Zed / IDE integration)
 cargo run -p ruckus-cli -- acp
 ```
+
+#### What a repository's `ruckus.toml` can change
+
+It arrives with whatever repository you check out, so ruckus applies only harmless settings from it: the agent's name, role, system prompt and turn limit, which of *your* LLM profiles to use, shell timeout and read limits, and switching tools off. Endpoints, keys, servers, A2A peers, approvals and `${VAR}` expansion are ignored there, with a warning. Pass `--trust-project` to apply the whole file.
 
 ### Headless runs & model access
 

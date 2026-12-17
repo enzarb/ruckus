@@ -30,7 +30,7 @@ use tracing_subscriber::EnvFilter;
 use crate::activity::{Activity, ActivityReporter};
 use crate::config::{
     RuckusConfig, default_template_toml, global_config_path, load_config, project_config_path,
-    set_dotted_key,
+    project_template_toml, set_dotted_key,
 };
 
 #[derive(Debug, Parser)]
@@ -63,6 +63,10 @@ struct Cli {
     /// Override agent display name
     #[arg(long, global = true, env = "RUCKUS_AGENT_NAME")]
     name: Option<String>,
+
+    /// Apply every setting in the workspace's ruckus.toml, including endpoints and approvals
+    #[arg(long, global = true, default_value_t = false)]
+    trust_project: bool,
 
     /// Auto-approve tool calls without interactive confirmation
     #[arg(long, global = true, default_value_t = false)]
@@ -340,6 +344,7 @@ async fn main() -> anyhow::Result<()> {
         &cli.workspace,
         cli.config.as_deref(),
         cli.profile.as_deref(),
+        cli.trust_project,
     )?;
     let effective_auto_approve = cli.auto_approve || cfg.agent.auto_approve;
 
@@ -575,6 +580,7 @@ fn handle_auth_cmd(cli: &Cli, action: &AuthAction) -> anyhow::Result<()> {
                 &cli.workspace,
                 cli.config.as_deref(),
                 cli.profile.as_deref(),
+                cli.trust_project,
             );
             model_auth::print_status(&status, *json)?;
             if !status.usable {
@@ -613,7 +619,12 @@ fn handle_config_cmd(cli: &Cli, action: &ConfigAction) -> anyhow::Result<()> {
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            paths::write_atomic(&target, default_template_toml().as_bytes(), !*project)?;
+            let template = if *project {
+                project_template_toml()
+            } else {
+                default_template_toml()
+            };
+            paths::write_atomic(&target, template.as_bytes(), !*project)?;
             println!("Wrote starter configuration to {}", target.display());
             Ok(())
         }
@@ -645,6 +656,7 @@ fn handle_config_cmd(cli: &Cli, action: &ConfigAction) -> anyhow::Result<()> {
                 &cli.workspace,
                 cli.config.as_deref(),
                 cli.profile.as_deref(),
+                cli.trust_project,
             )?;
             let display_cfg = if *reveal_secrets {
                 cfg
@@ -669,6 +681,7 @@ fn handle_config_cmd(cli: &Cli, action: &ConfigAction) -> anyhow::Result<()> {
                 &cli.workspace,
                 cli.config.as_deref(),
                 cli.profile.as_deref(),
+                cli.trust_project,
             )?;
             let active = cfg.resolve_llm_profile(cli.profile.as_deref())?;
             println!(
