@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Run svelte-kit sync and svelte-check for the Web UI"
+set -euo pipefail
+npm --prefix web run check "$@"

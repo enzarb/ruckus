@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Start local Postgres 19 dev container via docker compose"
+set -euo pipefail
+docker compose up -d db "$@"

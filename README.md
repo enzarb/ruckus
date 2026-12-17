@@ -1,0 +1,134 @@
+# Ruckus
+
+**Ruckus** is a modular Rust coding agent platform featuring a core agentic harness, hash-anchored local editing tools, web fetch & search, ACP (Agent Client Protocol) over stdio and WebSockets, A2A (Agent2Agent v1.0) inter-agent coordination, a self-hosted Rust WebSocket remote-control server backed by PostgreSQL ([PGOP](https://pgop.ruck.io)), and a SvelteKit 3 web interface built with `@ruckc/truss-ui`.
+
+## Workspace Layout
+
+- `crates/ruckus-core` — Core agentic harness: OpenAI-compatible streaming SSE provider (`LlmProvider`), `Tool`/`ToolRegistry`, interactive permission hooks, session management, and hierarchical `SubagentManager` + `AgentBus`.
+- `crates/ruckus-tools-local` — Workspace-scoped local tools: `read_file` (with 4-char line content hashes), atomic `hashedit`, `write_file`, `list_dir`, `glob`, `grep`, and `shell`.
+- `crates/ruckus-tools-web` — `web_fetch` (HTML-to-Markdown with private-IP SSRF guards) and pluggable `web_search` (`BraveSearchProvider`, `TavilySearchProvider`, `SearxngSearchProvider`, `FallbackSearchProvider`).
+- `crates/ruckus-a2a` — A2A v1.0 wire types, Agent Card discovery (`/.well-known/agent-card.json`), JSON-RPC 2.0 + SSE client & Axum router, and `RemoteAgentDispatcher` integration for subagent delegation.
+- `crates/ruckus-acp` — ACP JSON-RPC 2.0 adapter (`initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`, `session/request_permission`), stdio transport (`ruckus acp`), and outbound WebSocket uplink client (`ruckus connect`).
+- `crates/ruckus-server` — Self-hosted Rust + Axum + WebSockets remote-control hub and A2A gateway backed by PostgreSQL (`sqlx` migrations), with OIDC Authorization Code + PKCE session cookies, built-in RFC 8628 CLI Device Flow, Personal Access Tokens, and OIDC Bearer JWT verification.
+- `crates/ruckus-cli` — `ruckus` binary (`chat`, `run`, `acp`, `login`, `connect`).
+- `web/` — SvelteKit 3 (`@sveltejs/adapter-node`, Vite 8, Svelte 5) UI using `@ruckc/truss-ui`, `@ruckc/truss-chat`, `@ruckc/truss-markdown`, and `@ruckc/truss-graph`.
+- `charts/ruckus/` — Helm chart deploying `ruckus-server`, `ruckus-web`, PGOP (`pgop.ruck.io/v1alpha1`) PostgreSQL `Cluster`/`Role`/`Database`, and Enzarb (`enzarb.dev/v1alpha1`) `Exposure` + `OidcClient` resources (defaulting to `ruckus.enzarb.com`).
+- `deploy/pgop/` — Standalone PostgreSQL Operator (`pgop.ruck.io/v1alpha1`) `Cluster`, `Role`, `Database`, and `ruckus-server` Kubernetes manifests.
+
+## Quick Start
+
+### Build & Test (`mise` tasks)
+
+```bash
+# List available mise tasks
+mise tasks
+
+# Run all Rust tests and Web UI typechecks
+mise run test
+
+# Build the Rust workspace and SvelteKit 3 Web UI
+mise run build
+
+# Individual targets
+mise run rust:test
+mise run rust:build
+mise run web:check
+mise run web:build
+mise run dev:db
+mise run dev:server
+mise run dev:web
+```
+
+### Local CLI, TOML Configuration & ACP
+
+Ruckus layers `~/.config/ruckus/config.toml` (global) with optional `./ruckus.toml` (project override), or loads an explicit file via `--config <path>`. TOML string values support environment variable interpolation:
+
+- `${VAR}` — required (errors with the exact config key path if unset or empty)
+- `${VAR:-default}` — fallback value when unset or empty
+- `${VAR?}` — optional (becomes unset/`None` when undefined)
+- `$$` — literal `$`
+
+```bash
+# Generate a documented starter config (~/.config/ruckus/config.toml or ./ruckus.toml with --project)
+cargo run -p ruckus-cli -- config init
+cargo run -p ruckus-cli -- config set llms.default.api_key '${OPENAI_API_KEY}'
+cargo run -p ruckus-cli -- config show
+cargo run -p ruckus-cli -- config validate
+
+# Interactive chat (or switch named profiles from [llms.<name>])
+cargo run -p ruckus-cli -- chat
+cargo run -p ruckus-cli -- --profile qwen3 chat
+cargo run -p ruckus-cli -- --profile qwen3_coder chat
+
+# Single-shot prompt
+cargo run -p ruckus-cli -- run "Inspect Cargo.toml and summarize the workspace"
+
+# Run as an ACP stdio agent (for Zed / IDE integration)
+cargo run -p ruckus-cli -- acp
+```
+
+### Remote Control Server + Web UI
+
+#### Option A: Kubernetes via Helm (`charts/ruckus` & `HelmChart` CR)
+
+Deploys `ruckus-server`, `ruckus-web`, a [PGOP](https://pgop.ruck.io) PostgreSQL `Cluster`/`Role`/`Database`, an `enzarb.dev/v1alpha1` `OidcClient`, and an `enzarb.dev/v1alpha1` `Exposure` (replacing `rprox` with path-based routing for `/ws`, `/api`, `/auth`, `/a2a`, and `/healthz` to `ruckus-server` and `/` to `ruckus-web`):
+
+```bash
+# Deploy via Enzarb HelmChart CR (enzarb.dev/v1alpha1, OCI chart on enzarb.io)
+kubectl apply -f deploy/helmchart.yaml
+
+# Or install directly with Helm
+helm upgrade --install ruckus ./charts/ruckus \
+  --namespace env-ruckus \
+  --create-namespace
+```
+
+By default the chart serves `https://ruckus.enzarb.com`, pulls `enzarb.io/enzarb/ruckus/{server,web}:latest` using the `enzarb-registry` `imagePullSecret`, creates `OidcClient/ruckus` (wiring `enzarb-oidc-ruckus` including internal OIDC discovery/JWKS/token URLs into `ruckus-server`), and provisions PGOP `Cluster`/`Role`/`Database` (wiring `ruckus-ruckus-app-credentials` into `DATABASE_URL`). GitHub Actions CI (`.github/workflows/ci.yml`) runs on the `enzarb` runner to test the workspace, lint the chart, push both container images to `enzarb.io/enzarb/ruckus/{server,web}`, and push the OCI Helm chart to `oci://enzarb.io/enzarb/ruckus/charts/ruckus`.
+
+#### Option B: Full Stack via Docker Compose (Postgres + Server + Web UI + Proxy)
+
+```bash
+cp .env.example .env
+# Edit .env with your OIDC settings (or ALLOW_INSECURE_DEV_AUTH=true for local dev)
+docker compose up --build
+# or: mise run dev:up
+```
+
+Open `http://localhost:8080` ([`rprox`](https://github.com/ruckc/rprox) reverse-proxies `/api/*`, `/auth/*`, `/a2a/*`, `/ws/*`, and `/healthz` to `ruckus-server`, and serves the SvelteKit 3 `@sveltejs/adapter-node` UI on the same origin).
+
+#### Option C: Local Dev Processes
+
+1. **Start PostgreSQL** (via Docker Compose, or deploy `deploy/pgop/postgres.yaml` on Kubernetes with PGOP):
+
+   ```bash
+   docker compose up -d db
+   # or: mise run dev:db
+   ```
+
+2. **Start `ruckus-server`**:
+
+   ```bash
+   export DATABASE_URL="postgres://ruckus:ruckus-dev-password@127.0.0.1:5432/ruckus"
+   export PUBLIC_BASE_URL="http://localhost:5173"
+   export OIDC_ISSUER_URL="https://idp.example.com"
+   export OIDC_CLIENT_ID="ruckus"
+   export OIDC_CLIENT_SECRET="..."
+   cargo run -p ruckus-server
+   ```
+
+   *(For local testing without an OIDC provider, you can explicitly set `ALLOW_INSECURE_DEV_AUTH=true`.)*
+
+3. **Start the SvelteKit 3 Web UI**:
+
+   ```bash
+   cd web
+   npm install
+   npm run dev
+   ```
+
+4. **Authenticate & Connect a Local Agent via Device Flow**:
+
+   ```bash
+   cargo run -p ruckus-cli -- login --server http://localhost:5173
+   cargo run -p ruckus-cli -- connect --server http://localhost:5173
+   ```

@@ -1,0 +1,23 @@
+Ruckus has been deployed!
+
+Public URL:
+  {{ include "ruckus.publicBaseUrl" . }}
+
+Resources created in namespace "{{ .Release.Namespace }}":
+  - Server Service: {{ include "ruckus.server.fullname" . }}:{{ .Values.server.service.port }}
+  - Web UI Service: {{ include "ruckus.web.fullname" . }}:{{ .Values.web.service.port }}
+{{- if .Values.exposure.enabled }}
+  - Exposure:       {{ include "ruckus.fullname" . }} (routes /ws, /api, /auth, /a2a, /healthz -> server; / -> web)
+{{- end }}
+{{- if and .Values.oidc.enabled .Values.oidc.client.enabled }}
+  - OidcClient:     {{ include "ruckus.oidc.resourceName" . }} (secret: {{ include "ruckus.oidc.secretName" . }})
+{{- end }}
+{{- if .Values.postgres.enabled }}
+  - PGOP Cluster:   {{ include "ruckus.pg.clusterName" . }}
+  - PGOP Role:      {{ include "ruckus.pg.roleName" . }}
+  - PGOP Database:  {{ include "ruckus.pg.databaseName" . }} (secret: {{ include "ruckus.pg.secretName" . }})
+{{- end }}
+
+Connect a local Ruckus CLI agent:
+  ruckus login --server {{ include "ruckus.publicBaseUrl" . }}
+  ruckus connect --server {{ include "ruckus.publicBaseUrl" . }}

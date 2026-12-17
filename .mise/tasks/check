@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Type-check Rust workspace and Web UI"
+#MISE depends=["rust:check", "web:check"]
+set -euo pipefail

@@ -1,0 +1,161 @@
+# Default values for ruckus.
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Primary public hostname served by the Exposure CR.
+host: ruckus.enzarb.com
+
+# Optional explicit public base URL (defaults to "https://<host>").
+publicBaseUrl: ""
+
+imagePullSecrets:
+  - name: enzarb-registry
+
+serviceAccount:
+  create: true
+  automount: false
+  annotations: {}
+  name: ""
+
+# Enzarb Exposure CR (enzarb.dev/v1alpha1) — replaces the local rprox container.
+# Routes "/" to ruckus-web and API/WebSocket/auth/A2A paths to ruckus-server.
+exposure:
+  enabled: true
+  # Visibility: public (app handles its own sign-in via OIDC), enzarb users, or owner.
+  visibility: public
+  # Defaults to [ "<host>" ] when empty.
+  hosts: []
+  annotations: {}
+  # Additional path-prefix routes (Exposure supports up to 10 routes total; 5 are built-in).
+  extraRoutes: []
+
+# Enzarb OidcClient CR (enzarb.dev/v1alpha1) and OIDC configuration for ruckus-server.
+oidc:
+  enabled: true
+  client:
+    # Create the OidcClient CR. The controller populates Secret "enzarb-oidc-<name>".
+    enabled: true
+    # Optional override for OidcClient metadata.name (defaults to release fullname).
+    name: ""
+    # Display name shown on the OIDC consent screen.
+    clientName: Ruckus
+    # Defaults to [ "<publicBaseUrl>/auth/callback" ] when empty.
+    redirectUris: []
+    scopes:
+      - openid
+      - profile
+      - email
+    # Access policy: all_users, admins_only, or restricted.
+    accessPolicy: all_users
+    annotations: {}
+  # Override to use a pre-existing Secret instead of "enzarb-oidc-<oidc.client.name>".
+  existingSecret: ""
+  secretKeys:
+    issuer: issuer
+    clientId: client_id
+    clientSecret: client_secret
+    internalDiscoveryUrl: internal_discovery_url
+    internalJwksUri: internal_jwks_uri
+    internalTokenEndpoint: internal_token_endpoint
+  # Optional explicit OIDC audience for Bearer JWT verification.
+  audience: ""
+
+# PostgreSQL managed by PGOP (https://pgop.ruck.io — pgop.ruck.io/v1alpha1).
+postgres:
+  enabled: true
+  # Optional overrides for PGOP CR names (defaults derived from release fullname).
+  clusterName: ""
+  roleName: ""
+  databaseName: ""
+  image: postgres:19
+  replicas: 1
+  port: 5432
+  storage:
+    size: 10Gi
+    storageClassName: enzarb-lvm
+  # Optional per-role connection limit on the PGOP Role CR.
+  connectionLimit: null
+  extensions:
+    - name: uuid-ossp
+    - name: pg_trgm
+  # Override to use a pre-existing Secret instead of PGOP's "<database>-<role>-credentials".
+  existingSecret: ""
+  secretKey: uri
+
+# ruckus-server (Rust + Axum + WebSockets hub, A2A gateway, OIDC & Device Flow)
+server:
+  # Keep at 1 unless backed by shared WebSocket pub/sub; live agent uplinks live in-memory.
+  replicaCount: 1
+  strategy:
+    type: Recreate
+  image:
+    repository: enzarb.io/enzarb/ruckus/server
+    pullPolicy: Always
+    tag: latest
+  service:
+    type: ClusterIP
+    port: 8080
+    annotations: {}
+  logLevel: info,ruckus_server=debug
+  sessionCookieName: ruckus_session
+  sessionCookieSecure: true
+  sessionTtlSecs: 604800
+  deviceCodeTtlSecs: 600
+  allowInsecureDevAuth: false
+  extraEnv: []
+  podAnnotations: {}
+  podLabels: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# ruckus-web (SvelteKit 3 @sveltejs/adapter-node UI)
+web:
+  replicaCount: 1
+  image:
+    repository: enzarb.io/enzarb/ruckus/web
+    pullPolicy: Always
+    tag: latest
+  service:
+    type: ClusterIP
+    port: 3000
+    annotations: {}
+  extraEnv: []
+  podAnnotations: {}
+  podLabels: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}

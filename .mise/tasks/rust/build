@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+#MISE description="Build all crates and binaries in the Rust workspace"
+set -euo pipefail
+if ! command -v cargo >/dev/null 2>&1 && [ -d "${CARGO_HOME:-$HOME/.cargo}/bin" ]; then
+  export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+fi
+cargo build --workspace "$@"

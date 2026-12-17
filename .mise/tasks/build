@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Build the Rust workspace and SvelteKit 3 Web UI"
+#MISE depends=["rust:build", "web:build"]
+set -euo pipefail

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Build production bundle for the SvelteKit 3 Web UI"
+set -euo pipefail
+npm --prefix web run build "$@"

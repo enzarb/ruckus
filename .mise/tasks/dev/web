@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Run SvelteKit 3 Web UI dev server"
+set -euo pipefail
+npm --prefix web run dev -- "$@"

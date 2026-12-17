@@ -1,0 +1,83 @@
+# rprox reverse proxy configuration for Ruckus (db + server + web)
+
+listen = "0.0.0.0:8080"
+shutdown_timeout = "10s"
+
+[timeouts]
+connect = "5s"
+response_header = "30s"
+idle = "60s"
+
+# Long-lived WebSocket endpoints (/ws/agent uplink and /ws/client/{id} ACP bridge)
+[[routes]]
+name = "websockets"
+path = "/ws"
+preserve_host = true
+upstream = "http://server:8080"
+
+[routes.timeouts]
+connect = "5s"
+response_header = "15s"
+idle = "none"
+request = "none"
+
+# REST & SSE API endpoints
+[[routes]]
+name = "api"
+path = "/api"
+preserve_host = true
+upstream = "http://server:8080"
+
+[routes.timeouts]
+connect = "5s"
+response_header = "120s"
+idle = "5m"
+request = "none"
+
+# OIDC login/callback/logout/me & RFC 8628 CLI device flow
+[[routes]]
+name = "auth"
+path = "/auth"
+preserve_host = true
+upstream = "http://server:8080"
+
+[routes.timeouts]
+connect = "5s"
+response_header = "30s"
+
+# A2A (Agent2Agent v1.0) JSON-RPC & SSE gateway
+[[routes]]
+name = "a2a"
+path = "/a2a"
+preserve_host = true
+upstream = "http://server:8080"
+
+[routes.timeouts]
+connect = "5s"
+response_header = "120s"
+idle = "5m"
+request = "none"
+
+# Server health check
+[[routes]]
+name = "healthz"
+path = "/healthz"
+upstream = "http://server:8080"
+
+[routes.timeouts]
+connect = "2s"
+response_header = "5s"
+request = "5s"
+
+# SvelteKit 3 Web UI (catch-all; supports Vite HMR WebSockets in dev mode)
+[[routes]]
+name = "web"
+path = "/"
+preserve_host = true
+upstream = "http://web:3000"
+
+[routes.timeouts]
+connect = "5s"
+response_header = "30s"
+idle = "none"
+request = "none"

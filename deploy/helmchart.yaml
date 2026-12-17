@@ -1,0 +1,25 @@
+apiVersion: enzarb.dev/v1alpha1
+kind: HelmChart
+metadata:
+  name: ruckus
+  namespace: env-ruckus
+spec:
+  # Do not apply this file yet: environments cannot pull charts from the enzarb org, so the
+  # download fails. Until enzarb adds org access, the live HelmChart has this same chart inline
+  # in chartContent (not committed here).
+  chart: oci://enzarb.io/enzarb/ruckus/charts/ruckus
+  version: "0.1.0"
+  targetNamespace: env-ruckus
+  failurePolicy: abort
+  values:
+    host: ruckus.enzarb.com
+    server:
+      image:
+        repository: enzarb.io/enzarb/ruckus/server
+        tag: latest
+        pullPolicy: Always
+    web:
+      image:
+        repository: enzarb.io/enzarb/ruckus/web
+        tag: latest
+        pullPolicy: Always

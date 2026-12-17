@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ruckus-core",
+    "crates/ruckus-tools-local",
+    "crates/ruckus-tools-web",
+    "crates/ruckus-a2a",
+    "crates/ruckus-acp",
+    "crates/ruckus-server",
+    "crates/ruckus-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "macros"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+futures-util = "0.3"
+globset = "0.4"
+hex = "0.4"
+ignore = "0.4"
+jsonwebtoken = "9"
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+scraper = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tokio-util = "0.7"
+toml = "0.8"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+ruckus-core = { path = "crates/ruckus-core" }
+ruckus-tools-local = { path = "crates/ruckus-tools-local" }
+ruckus-tools-web = { path = "crates/ruckus-tools-web" }
+ruckus-a2a = { path = "crates/ruckus-a2a" }
+ruckus-acp = { path = "crates/ruckus-acp" }

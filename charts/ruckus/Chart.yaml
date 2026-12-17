@@ -1,0 +1,15 @@
+apiVersion: v2
+name: ruckus
+description: Ruckus coding agent remote-control server, SvelteKit web UI, and PGOP PostgreSQL database
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - ruckus
+  - coding-agent
+  - acp
+  - a2a
+  - pgop
+home: https://ruckus.enzarb.com
+sources:
+  - https://github.com/enzarb/ruckus

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Run all Rust tests and Web UI checks"
+#MISE depends=["rust:test", "web:check"]
+set -euo pipefail

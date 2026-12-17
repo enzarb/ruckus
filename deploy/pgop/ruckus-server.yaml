@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ruckus-server
+  namespace: ruckus
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ruckus-server
+  template:
+    metadata:
+      labels:
+        app: ruckus-server
+    spec:
+      containers:
+        - name: ruckus-server
+          image: ghcr.io/ruckc/ruckus-server:latest
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: LISTEN_ADDR
+              value: "0.0.0.0:8080"
+            - name: PUBLIC_BASE_URL
+              value: "https://ruckus.example.com"
+            - name: PGHOST
+              value: "ruckus-pg-primary.ruckus.svc.cluster.local"
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              value: "ruckus"
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: ruckus-pg-ruckus-app-credentials
+                  key: username
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ruckus-pg-ruckus-app-credentials
+                  key: password
+            - name: OIDC_ISSUER_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ruckus-oidc
+                  key: issuer_url
+            - name: OIDC_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: ruckus-oidc
+                  key: client_id
+            - name: OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: ruckus-oidc
+                  key: client_secret
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ruckus-server
+  namespace: ruckus
+spec:
+  selector:
+    app: ruckus-server
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

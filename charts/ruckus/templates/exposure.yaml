@@ -1,0 +1,43 @@
+{{- if .Values.exposure.enabled }}
+apiVersion: enzarb.dev/v1alpha1
+kind: Exposure
+metadata:
+  name: {{ include "ruckus.fullname" . }}
+  labels:
+    {{- include "ruckus.labels" . | nindent 4 }}
+  {{- with .Values.exposure.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  service: {{ include "ruckus.web.fullname" . }}
+  port: {{ .Values.web.service.port }}
+  visibility: {{ .Values.exposure.visibility }}
+  {{- if or .Values.exposure.hosts .Values.host }}
+  hosts:
+    {{- if .Values.exposure.hosts }}
+    {{- toYaml .Values.exposure.hosts | nindent 4 }}
+    {{- else }}
+    - {{ .Values.host | quote }}
+    {{- end }}
+  {{- end }}
+  routes:
+    - pathPrefix: /ws
+      service: {{ include "ruckus.server.fullname" . }}
+      port: {{ .Values.server.service.port }}
+    - pathPrefix: /api
+      service: {{ include "ruckus.server.fullname" . }}
+      port: {{ .Values.server.service.port }}
+    - pathPrefix: /auth
+      service: {{ include "ruckus.server.fullname" . }}
+      port: {{ .Values.server.service.port }}
+    - pathPrefix: /a2a
+      service: {{ include "ruckus.server.fullname" . }}
+      port: {{ .Values.server.service.port }}
+    - pathPrefix: /healthz
+      service: {{ include "ruckus.server.fullname" . }}
+      port: {{ .Values.server.service.port }}
+    {{- with .Values.exposure.extraRoutes }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

@@ -1,0 +1,173 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test & Lint
+    runs-on: enzarb
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Rust tests
+        run: |
+          if [ -d "$HOME/.cargo/bin" ]; then
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          if command -v cargo >/dev/null 2>&1; then
+            cargo test --workspace --locked
+          else
+            mise x rust -- cargo test --workspace --locked
+          fi
+
+      - name: Web typecheck & build
+        run: |
+          npm --prefix web ci
+          npm --prefix web run check
+          npm --prefix web run build
+
+      - name: Lint Helm chart
+        run: |
+          if command -v helm >/dev/null 2>&1; then
+            helm lint --strict charts/ruckus
+          else
+            mise x helm -- helm lint --strict charts/ruckus
+          fi
+
+  images:
+    name: Build & Push (${{ matrix.component }})
+    runs-on: enzarb
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        component:
+          - server
+          - web
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Compute image tags
+        id: meta
+        env:
+          COMPONENT: ${{ matrix.component }}
+          GIT_SHA: ${{ github.sha }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          IMAGE="enzarb.io/enzarb/ruckus/${COMPONENT}"
+          SHORT_SHA="${GIT_SHA:0:7}"
+          TAGS=("${IMAGE}:sha-${SHORT_SHA}")
+
+          if [ "${REF}" = "refs/heads/main" ]; then
+            TAGS+=("${IMAGE}:latest")
+          fi
+
+          if [ "${REF_TYPE}" = "tag" ]; then
+            TAGS+=("${IMAGE}:${REF_NAME}")
+            SEMVER="${REF_NAME#v}"
+            if [ "${SEMVER}" != "${REF_NAME}" ]; then
+              TAGS+=("${IMAGE}:${SEMVER}")
+            fi
+          fi
+
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "${TAGS[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          printf 'Computed tags:\n'
+          printf '  - %s\n' "${TAGS[@]}"
+
+      - name: Build container image
+        env:
+          COMPONENT: ${{ matrix.component }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          TAG_ARGS=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && TAG_ARGS+=(-t "$tag")
+          done <<< "$TAGS"
+
+          docker build \
+            -f "deploy/docker/${COMPONENT}.Dockerfile" \
+            "${TAG_ARGS[@]}" \
+            .
+
+      - name: Push container image to enzarb.io
+        if: github.event_name != 'pull_request'
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && docker push "$tag"
+          done <<< "$TAGS"
+
+  chart:
+    name: Package & Push Helm Chart
+    runs-on: enzarb
+    needs: test
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Package and push OCI Helm chart to enzarb.io
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          HELM_BIN="helm"
+          if ! command -v helm >/dev/null 2>&1; then
+            HELM_BIN="mise x helm -- helm"
+          fi
+
+          CA_ARGS=()
+          if [ -f /etc/docker/certs.d/enzarb.io/ca.crt ]; then
+            CA_ARGS=(--ca-file /etc/docker/certs.d/enzarb.io/ca.crt)
+          fi
+
+          BASE_VERSION="$(awk '/^version:/ { print $2; exit }' charts/ruckus/Chart.yaml)"
+          SHORT_SHA="${GIT_SHA:0:7}"
+          mkdir -p /tmp/ruckus-charts
+
+          if [ "${REF_TYPE}" = "tag" ]; then
+            VERSION="${REF_NAME#v}"
+            $HELM_BIN package charts/ruckus \
+              --version "${VERSION}" \
+              --app-version "${VERSION}" \
+              --destination /tmp/ruckus-charts
+            if [ "${EVENT_NAME}" != "pull_request" ]; then
+              $HELM_BIN push "/tmp/ruckus-charts/ruckus-${VERSION}.tgz" \
+                oci://enzarb.io/enzarb/ruckus/charts "${CA_ARGS[@]}"
+            fi
+          else
+            $HELM_BIN package charts/ruckus \
+              --version "${BASE_VERSION}" \
+              --destination /tmp/ruckus-charts
+            $HELM_BIN package charts/ruckus \
+              --version "${BASE_VERSION}-sha.${SHORT_SHA}" \
+              --destination /tmp/ruckus-charts
+            if [ "${EVENT_NAME}" != "pull_request" ]; then
+              $HELM_BIN push "/tmp/ruckus-charts/ruckus-${BASE_VERSION}-sha.${SHORT_SHA}.tgz" \
+                oci://enzarb.io/enzarb/ruckus/charts "${CA_ARGS[@]}"
+              if [ "${REF}" = "refs/heads/main" ]; then
+                $HELM_BIN push "/tmp/ruckus-charts/ruckus-${BASE_VERSION}.tgz" \
+                  oci://enzarb.io/enzarb/ruckus/charts "${CA_ARGS[@]}"
+              fi
+            fi
+          fi

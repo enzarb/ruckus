@@ -1,0 +1,23 @@
+{{- if and .Values.oidc.enabled .Values.oidc.client.enabled }}
+apiVersion: enzarb.dev/v1alpha1
+kind: OidcClient
+metadata:
+  name: {{ include "ruckus.oidc.resourceName" . }}
+  labels:
+    {{- include "ruckus.labels" . | nindent 4 }}
+  {{- with .Values.oidc.client.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  clientName: {{ .Values.oidc.client.clientName | quote }}
+  redirectUris:
+    {{- if .Values.oidc.client.redirectUris }}
+    {{- toYaml .Values.oidc.client.redirectUris | nindent 4 }}
+    {{- else }}
+    - {{ printf "%s/auth/callback" (include "ruckus.publicBaseUrl" .) | quote }}
+    {{- end }}
+  scopes:
+    {{- toYaml .Values.oidc.client.scopes | nindent 4 }}
+  accessPolicy: {{ .Values.oidc.client.accessPolicy }}
+{{- end }}

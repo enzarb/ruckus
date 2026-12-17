@@ -1,0 +1,34 @@
+apiVersion: pgop.ruck.io/v1alpha1
+kind: Cluster
+metadata:
+  name: ruckus-pg
+  namespace: ruckus
+spec:
+  image: postgres:19
+  replicas: 1
+  port: 5432
+  storage:
+    size: 10Gi
+---
+apiVersion: pgop.ruck.io/v1alpha1
+kind: Role
+metadata:
+  name: ruckus-app
+  namespace: ruckus
+spec:
+  clusterRef:
+    name: ruckus-pg
+  login: true
+---
+apiVersion: pgop.ruck.io/v1alpha1
+kind: Database
+metadata:
+  name: ruckus
+  namespace: ruckus
+spec:
+  clusterRef:
+    name: ruckus-pg
+  owner: ruckus-app
+  extensions:
+    - name: uuid-ossp
+    - name: pg_trgm

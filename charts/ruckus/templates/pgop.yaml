@@ -1,0 +1,49 @@
+{{- if .Values.postgres.enabled }}
+apiVersion: pgop.ruck.io/v1alpha1
+kind: Cluster
+metadata:
+  name: {{ include "ruckus.pg.clusterName" . }}
+  labels:
+    {{- include "ruckus.labels" . | nindent 4 }}
+    app.kubernetes.io/component: database
+spec:
+  image: {{ .Values.postgres.image | quote }}
+  replicas: {{ .Values.postgres.replicas }}
+  port: {{ .Values.postgres.port }}
+  storage:
+    size: {{ .Values.postgres.storage.size | quote }}
+    {{- with .Values.postgres.storage.storageClassName }}
+    storageClassName: {{ . | quote }}
+    {{- end }}
+---
+apiVersion: pgop.ruck.io/v1alpha1
+kind: Role
+metadata:
+  name: {{ include "ruckus.pg.roleName" . }}
+  labels:
+    {{- include "ruckus.labels" . | nindent 4 }}
+    app.kubernetes.io/component: database
+spec:
+  clusterRef:
+    name: {{ include "ruckus.pg.clusterName" . }}
+  login: true
+  {{- if not (kindIs "invalid" .Values.postgres.connectionLimit) }}
+  connectionLimit: {{ .Values.postgres.connectionLimit }}
+  {{- end }}
+---
+apiVersion: pgop.ruck.io/v1alpha1
+kind: Database
+metadata:
+  name: {{ include "ruckus.pg.databaseName" . }}
+  labels:
+    {{- include "ruckus.labels" . | nindent 4 }}
+    app.kubernetes.io/component: database
+spec:
+  clusterRef:
+    name: {{ include "ruckus.pg.clusterName" . }}
+  owner: {{ include "ruckus.pg.roleName" . }}
+  {{- with .Values.postgres.extensions }}
+  extensions:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}

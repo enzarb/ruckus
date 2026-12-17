@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Install SvelteKit 3 Web UI dependencies"
+set -euo pipefail
+npm --prefix web install "$@"

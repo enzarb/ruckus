@@ -1,0 +1,71 @@
+services:
+  db:
+    image: docker.io/library/postgres:19
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ruckus}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ruckus-dev-password}
+      POSTGRES_DB: ${POSTGRES_DB:-ruckus}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - ruckus_pg_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ruckus} -d ${POSTGRES_DB:-ruckus}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  server:
+    build:
+      context: .
+      dockerfile: deploy/docker/server.Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      LISTEN_ADDR: 0.0.0.0:8080
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8080}
+      DATABASE_URL: postgres://${POSTGRES_USER:-ruckus}:${POSTGRES_PASSWORD:-ruckus-dev-password}@db:5432/${POSTGRES_DB:-ruckus}
+      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-}
+      OIDC_SCOPES: ${OIDC_SCOPES:-openid profile email}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+      ALLOW_INSECURE_DEV_AUTH: ${ALLOW_INSECURE_DEV_AUTH:-false}
+      RUST_LOG: ${RUST_LOG:-info,ruckus_server=debug}
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ruckus-server", "--healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  web:
+    build:
+      context: .
+      dockerfile: deploy/docker/web.Dockerfile
+    depends_on:
+      server:
+        condition: service_healthy
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      ORIGIN: ${PUBLIC_BASE_URL:-http://localhost:8080}
+
+  proxy:
+    image: ghcr.io/ruckc/rprox:latest
+    command: ["--config", "/etc/rprox/rprox.toml"]
+    cap_drop:
+      - ALL
+    depends_on:
+      server:
+        condition: service_healthy
+      web:
+        condition: service_started
+    ports:
+      - "${RUCKUS_PORT:-8080}:8080"
+    volumes:
+      - ./deploy/docker/rprox.toml:/etc/rprox/rprox.toml:ro
+
+volumes:
+  ruckus_pg_data:

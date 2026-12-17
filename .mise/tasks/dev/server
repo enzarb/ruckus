@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+#MISE description="Run ruckus-server locally"
+set -euo pipefail
+if ! command -v cargo >/dev/null 2>&1 && [ -d "${CARGO_HOME:-$HOME/.cargo}/bin" ]; then
+  export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+fi
+cargo run -p ruckus-server -- "$@"

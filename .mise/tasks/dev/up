@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Build and start the dev stack (web HMR autoreload + server + db + rprox)"
+set -euo pipefail
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build "$@"
