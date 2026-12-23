@@ -14,10 +14,10 @@
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json"
   },
   "dependencies": {
-    "@ruckc/truss-chat": "^1.80.0",
-    "@ruckc/truss-graph": "^1.80.0",
-    "@ruckc/truss-markdown": "^1.80.0",
-    "@ruckc/truss-ui": "^1.80.0"
+    "@ruckc/truss-chat": "^1.82.1",
+    "@ruckc/truss-graph": "^1.82.1",
+    "@ruckc/truss-markdown": "^1.82.1",
+    "@ruckc/truss-ui": "^1.82.1"
   },
   "devDependencies": {
     "@sveltejs/adapter-node": "^6.0.7",
