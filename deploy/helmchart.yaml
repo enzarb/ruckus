@@ -5,7 +5,7 @@ metadata:
   namespace: env-ruckus
 spec:
   chart: oci://enzarb.io/enzarb/ruckus/charts/ruckus
-  version: "0.2.1"
+  version: "0.2.2"
   targetNamespace: env-ruckus
   failurePolicy: abort
   values:
@@ -13,10 +13,10 @@ spec:
     server:
       image:
         repository: enzarb.io/enzarb/ruckus/server
-        tag: "0.2.1"
+        tag: "0.2.2"
         pullPolicy: Always
     web:
       image:
         repository: enzarb.io/enzarb/ruckus/web
-        tag: "0.2.1"
+        tag: "0.2.2"
         pullPolicy: Always
