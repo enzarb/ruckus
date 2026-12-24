@@ -128,7 +128,7 @@
 			{/if}
 
 			{#if deviceInfo}
-				{@const info = deviceInfo}
+				{const info = $derived(deviceInfo)}
 				<Card>
 					{#snippet header()}
 						<Cluster justify="between" align="center">
